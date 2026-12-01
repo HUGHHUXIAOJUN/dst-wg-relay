@@ -76,6 +76,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/nodes/register", s.handleRegisterNode)
 	s.mux.HandleFunc("POST /api/v1/nodes/{id}/heartbeat", s.handleHeartbeatNode)
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/snapshot", s.handleNodeSnapshot)
+	s.mux.HandleFunc("POST /api/v1/nodes/{id}/reset-traffic", s.handleResetNodeTraffic)
 	s.mux.HandleFunc("DELETE /api/v1/nodes/{id}", s.handleDeleteNode)
 	s.mux.HandleFunc("POST /api/v1/nodes/{id}/revoke", s.requireAdmin(s.handleRevokeNode))
 	s.mux.HandleFunc("POST /api/v1/nodes/{id}/unrevoke", s.requireAdmin(s.handleUnrevokeNode))
@@ -99,8 +100,24 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleListGames(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"games": s.alloc.Games()})
+func (s *Server) handleListGames(w http.ResponseWriter, r *http.Request) {
+	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	if nodeID == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"games": s.alloc.Games()})
+		return
+	}
+	merged, custom, note, enabled, err := s.alloc.GamesForNode(nodeID, s.nowFn())
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id":                  nodeID,
+		"games":                    merged,
+		"custom_games":             custom,
+		"custom_templates_enabled": enabled,
+		"custom_templates_note":    note,
+	})
 }
 
 func (s *Server) handleAuthRegister(w http.ResponseWriter, r *http.Request) {
@@ -207,6 +224,16 @@ func (s *Server) handleNodeSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleResetNodeTraffic(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.PathValue("id")
+	resp, err := s.alloc.ResetNodeTraffic(nodeID, s.resolveNodeCreds(r), s.nowFn())
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
@@ -426,6 +453,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusServiceUnavailable, "node_offline", err.Error())
 	case errors.Is(err, allocator.ErrQuotaExceeded):
 		writeError(w, http.StatusTooManyRequests, "quota_exceeded", err.Error())
+	case errors.Is(err, allocator.ErrNodeTrafficExceeded):
+		writeError(w, http.StatusConflict, "traffic_exceeded", err.Error())
 	case errors.Is(err, allocator.ErrNodeCapacityFull):
 		writeError(w, http.StatusConflict, "capacity_full", err.Error())
 	default:

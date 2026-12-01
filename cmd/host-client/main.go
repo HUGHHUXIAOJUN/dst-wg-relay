@@ -77,10 +77,10 @@ func runClient(args []string) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	registry := gamespec.DefaultRegistry()
-	spec, ok := registry[*gameID]
+	spec, ok := registry[strings.TrimSpace(*gameID)]
 	if !ok {
-		logger.Error("unknown game profile", "game", *gameID)
-		os.Exit(1)
+		// Allow node-scoped custom game templates resolved by control-server during AllocateTunnel.
+		spec = gamespec.Spec{ID: strings.TrimSpace(*gameID)}
 	}
 
 	clientID, err := identity.LoadOrCreateClient(*stateDir)

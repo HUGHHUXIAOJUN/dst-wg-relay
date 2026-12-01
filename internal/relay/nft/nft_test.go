@@ -43,6 +43,16 @@ func TestRenderScripts(t *testing.T) {
 	if allow != "add element ip dst_relay egress_whitelist { 54.1.2.3 timeout 60s }\n" {
 		t.Fatalf("unexpected allow script: %s", allow)
 	}
+
+	staticScript := RenderStaticEgressCIDRsScript("dst_relay", []netip.Prefix{
+		netip.MustParsePrefix("43.130.0.0/16"),
+		netip.MustParsePrefix("43.130.1.5/32"), // covered by /16, must be skipped to prevent interval conflict
+		netip.MustParsePrefix("1.2.3.4/32"),
+	})
+	wantStatic := "flush set ip dst_relay static_egress_cidrs\nadd element ip dst_relay static_egress_cidrs { 1.2.3.4/32, 43.130.0.0/16 }\n"
+	if staticScript != wantStatic {
+		t.Fatalf("unexpected static cidr script:\ngot:\n%s\nwant:\n%s", staticScript, wantStatic)
+	}
 }
 
 func TestMultiInstanceIsolationRules(t *testing.T) {

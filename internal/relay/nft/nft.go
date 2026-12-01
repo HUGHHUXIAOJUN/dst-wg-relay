@@ -39,6 +39,7 @@ type Manager interface {
 	EnsureBase(ctx context.Context) error
 	SyncPortMappings(ctx context.Context, mappings []PortMapping) error
 	AllowEgressIPs(ctx context.Context, ips []netip.Addr, ttl time.Duration) error
+	SyncStaticEgressCIDRs(ctx context.Context, prefixes []netip.Prefix) error
 }
 
 // RenderBaseRuleset renders the initial nftables table, maps, sets, and chains.
@@ -70,6 +71,11 @@ table ip %[1]s {
         timeout 10m
     }
 
+    set static_egress_cidrs {
+        type ipv4_addr
+        flags interval
+    }
+
     chain prerouting {
         type nat hook prerouting priority dstnat; policy accept;
         %[4]s
@@ -86,6 +92,7 @@ table ip %[1]s {
         ct state established,related accept
         iifname "%[2]s" oifname "%[3]s" ct status dnat accept
         iifname "%[3]s" oifname "%[2]s" ip daddr @egress_whitelist accept
+        iifname "%[3]s" oifname "%[2]s" ip daddr @static_egress_cidrs accept
         iifname "%[3]s" oifname "%[2]s" drop
         iifname "%[3]s" oifname != "%[2]s" drop
     }
@@ -137,6 +144,54 @@ func RenderAllowEgressScript(table string, ips []netip.Addr, ttl time.Duration) 
 		return ""
 	}
 	return fmt.Sprintf("add element ip %s egress_whitelist { %s }\n", table, strings.Join(elems, ", "))
+}
+
+// RenderStaticEgressCIDRsScript builds an atomic script replacing custom template static IPv4/CIDR rules.
+func RenderStaticEgressCIDRsScript(table string, prefixes []netip.Prefix) string {
+	table = SanitizeTableName(table)
+	minimal := minimalNonOverlappingIPv4Prefixes(prefixes)
+	var b strings.Builder
+	fmt.Fprintf(&b, "flush set ip %s static_egress_cidrs\n", table)
+	if len(minimal) == 0 {
+		return b.String()
+	}
+	elems := make([]string, 0, len(minimal))
+	for _, p := range minimal {
+		elems = append(elems, p.String())
+	}
+	fmt.Fprintf(&b, "add element ip %s static_egress_cidrs { %s }\n", table, strings.Join(elems, ", "))
+	return b.String()
+}
+
+func minimalNonOverlappingIPv4Prefixes(prefixes []netip.Prefix) []netip.Prefix {
+	var valid []netip.Prefix
+	for _, p := range prefixes {
+		if p.IsValid() && p.Addr().Is4() {
+			valid = append(valid, p.Masked())
+		}
+	}
+	// Sort broadest prefix (fewest mask bits) first so covered sub-prefixes are skipped cleanly.
+	sort.Slice(valid, func(i, j int) bool {
+		if valid[i].Bits() != valid[j].Bits() {
+			return valid[i].Bits() < valid[j].Bits()
+		}
+		return valid[i].String() < valid[j].String()
+	})
+	var out []netip.Prefix
+	for _, candidate := range valid {
+		covered := false
+		for _, kept := range out {
+			if kept.Overlaps(candidate) && kept.Bits() <= candidate.Bits() {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			out = append(out, candidate)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
+	return out
 }
 
 // SanitizeTableName normalizes an nftables table identifier to [a-zA-Z_][a-zA-Z0-9_]*.
@@ -198,6 +253,10 @@ func (m *CLIManager) AllowEgressIPs(ctx context.Context, ips []netip.Addr, ttl t
 	return runNFT(ctx, script)
 }
 
+func (m *CLIManager) SyncStaticEgressCIDRs(ctx context.Context, prefixes []netip.Prefix) error {
+	return runNFT(ctx, RenderStaticEgressCIDRsScript(m.cfg.TableName, prefixes))
+}
+
 func runNFT(ctx context.Context, script string) error {
 	var stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
@@ -220,6 +279,9 @@ type DryRunManager struct {
 // NewDryRunManager creates a non-privileged simulation firewall manager.
 func NewDryRunManager(cfg Config, logger *slog.Logger) *DryRunManager {
 	cfg.TableName = SanitizeTableName(cfg.TableName)
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &DryRunManager{cfg: cfg, logger: logger}
 }
 
@@ -243,6 +305,14 @@ func (d *DryRunManager) AllowEgressIPs(_ context.Context, ips []netip.Addr, ttl 
 	script := strings.TrimSpace(RenderAllowEgressScript(d.cfg.TableName, ips, ttl))
 	if script != "" {
 		d.logger.Info("[dry-run] nft egress_whitelist updated", "script", script)
+	}
+	return nil
+}
+
+func (d *DryRunManager) SyncStaticEgressCIDRs(_ context.Context, prefixes []netip.Prefix) error {
+	script := strings.TrimSpace(RenderStaticEgressCIDRsScript(d.cfg.TableName, prefixes))
+	if len(prefixes) > 0 {
+		d.logger.Info("[dry-run] nft static_egress_cidrs synced", "count", len(prefixes), "script", script)
 	}
 	return nil
 }

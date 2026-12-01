@@ -149,7 +149,7 @@ func initEmptyMaps(st *State) {
 
 func cloneState(src State) State {
 	out := State{
-		Nodes:             maps.Clone(src.Nodes),
+		Nodes:             make(map[string]proto.NodeRecord, len(src.Nodes)),
 		Tunnels:           make(map[string]proto.TunnelLease, len(src.Tunnels)),
 		RevokedNodes:      maps.Clone(src.RevokedNodes),
 		ReleasedInstances: maps.Clone(src.ReleasedInstances),
@@ -158,6 +158,9 @@ func cloneState(src State) State {
 		EnrollTokens:      maps.Clone(src.EnrollTokens),
 	}
 	initEmptyMaps(&out)
+	for k, n := range src.Nodes {
+		out.Nodes[k] = n.Clone()
+	}
 	for k, v := range src.Tunnels {
 		if v.Ports != nil {
 			portsCopy := make([]uint16, len(v.Ports))

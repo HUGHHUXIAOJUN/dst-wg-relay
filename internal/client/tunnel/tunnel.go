@@ -135,6 +135,9 @@ func (s *Session) Acquire(ctx context.Context) (proto.TunnelLease, error) {
 		return proto.TunnelLease{}, err
 	}
 	s.lease = resp.Tunnel
+	if resp.GameSpec.ID != "" {
+		s.Game = resp.GameSpec
+	}
 	s.controlToken = resp.ControlToken
 	s.hbInterval = time.Duration(resp.HeartbeatIntervalSec) * time.Second
 	if s.hbInterval <= 0 {
@@ -241,7 +244,7 @@ func (s *Session) pickFirstOnlineNode(ctx context.Context) (string, error) {
 		return "", err
 	}
 	for _, n := range resp.Nodes {
-		if n.Online {
+		if n.Online && !n.TrafficExceeded && n.Status != proto.NodeStatusTrafficExceeded {
 			return n.NodeID, nil
 		}
 	}

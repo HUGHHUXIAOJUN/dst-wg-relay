@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"dst-wg-relay/internal/pkg/gamespec"
 	"dst-wg-relay/internal/pkg/wgkey"
 )
 
@@ -17,6 +18,13 @@ type TunnelStatus string
 const (
 	TunnelStatusActive   TunnelStatus = "active"
 	TunnelStatusReleased TunnelStatus = "released"
+)
+
+// Node runtime states reported to the web portal and used for tunnel scheduling.
+const (
+	NodeStatusOnline          = "online"
+	NodeStatusTrafficExceeded = "traffic_exceeded"
+	NodeStatusOffline         = "offline"
 )
 
 // AuthRegisterRequest registers a portal account (primarily for node contributors / admins).
@@ -45,22 +53,46 @@ type AuthResponse struct {
 	User  AuthUserView `json:"user"`
 }
 
+// NodeTrafficStats reports real-time throughput and cumulative day/month traffic on a relay node.
+type NodeTrafficStats struct {
+	Source       string    `json:"source,omitempty"` // "auto", "proc", "vnstat", "off"
+	Interface    string    `json:"interface,omitempty"`
+	Month        string    `json:"month,omitempty"`
+	Day          string    `json:"day,omitempty"`
+	RxRateBps    uint64    `json:"rx_rate_bps,omitempty"`
+	TxRateBps    uint64    `json:"tx_rate_bps,omitempty"`
+	DayRxBytes   uint64    `json:"day_rx_bytes,omitempty"`
+	DayTxBytes   uint64    `json:"day_tx_bytes,omitempty"`
+	MonthRxBytes uint64    `json:"month_rx_bytes,omitempty"`
+	MonthTxBytes uint64    `json:"month_tx_bytes,omitempty"`
+	LimitBytes   uint64    `json:"limit_bytes,omitempty"`
+	Exceeded     bool      `json:"exceeded,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at,omitempty"`
+}
+
 // NodeRegisterRequest is sent by relay-agent when registering or updating a relay node.
 type NodeRegisterRequest struct {
-	NodeID         string `json:"node_id"`
-	InstanceID     string `json:"instance_id,omitempty"`
-	Name           string `json:"name"`
-	Region         string `json:"region"`
-	PublicIP       string `json:"public_ip"`
-	WGPort         uint16 `json:"wg_port"`
-	WGPublicKey    string `json:"wg_public_key"`
-	TunnelCIDR     string `json:"tunnel_cidr"`
-	PortRangeStart uint16 `json:"port_range_start"`
-	PortRangeEnd   uint16 `json:"port_range_end"`
-	MaxTunnels     int    `json:"max_tunnels"`
-	RateLimitMbps  int    `json:"rate_limit_mbps,omitempty"`
-	IsPrivate      bool   `json:"is_private,omitempty"`
-	NodeToken      string `json:"node_token,omitempty"`
+	NodeID                   string          `json:"node_id"`
+	InstanceID               string          `json:"instance_id,omitempty"`
+	Name                     string          `json:"name"`
+	Region                   string          `json:"region"`
+	PublicIP                 string          `json:"public_ip"`
+	WGPort                   uint16          `json:"wg_port"`
+	WGPublicKey              string          `json:"wg_public_key"`
+	TunnelCIDR               string          `json:"tunnel_cidr"`
+	PortRangeStart           uint16          `json:"port_range_start"`
+	PortRangeEnd             uint16          `json:"port_range_end"`
+	MaxTunnels               int             `json:"max_tunnels"`
+	RateLimitMbps            int             `json:"rate_limit_mbps,omitempty"`
+	IsPrivate                bool            `json:"is_private,omitempty"`
+	NodeToken                string          `json:"node_token,omitempty"`
+	IdleTimeoutSec           int             `json:"idle_timeout_sec,omitempty"` // 0 means never disconnect idle rooms
+	ClientOfflineTTLSec      int             `json:"client_offline_ttl_sec,omitempty"`
+	TrafficMode              string          `json:"traffic_mode,omitempty"`
+	MonthlyTrafficLimitBytes uint64          `json:"monthly_traffic_limit_bytes,omitempty"`
+	CustomTemplatesEnabled   bool            `json:"custom_templates_enabled,omitempty"`
+	CustomTemplatesNote      string          `json:"custom_templates_note,omitempty"`
+	CustomGames              []gamespec.Spec `json:"custom_games,omitempty"`
 	// ProbeURL is an optional HTTP/HTTPS endpoint exposed on the relay node itself
 	// (e.g. https://hk1.example.com/ping) so browsers can measure User -> Relay TCP RTT directly.
 	ProbeURL string `json:"probe_url,omitempty"`
@@ -94,6 +126,9 @@ func (r NodeRegisterRequest) Validate() error {
 	if r.MaxTunnels <= 0 {
 		return fmt.Errorf("max_tunnels must be > 0")
 	}
+	if r.IdleTimeoutSec < 0 {
+		return fmt.Errorf("idle_timeout_sec must be >= 0")
+	}
 	if r.ProbeURL != "" && !strings.HasPrefix(r.ProbeURL, "http://") && !strings.HasPrefix(r.ProbeURL, "https://") {
 		return fmt.Errorf("probe_url must start with http:// or https://")
 	}
@@ -102,52 +137,108 @@ func (r NodeRegisterRequest) Validate() error {
 
 // NodeRecord holds full persisted node metadata inside control-server.
 type NodeRecord struct {
-	NodeID         string    `json:"node_id"`
-	InstanceID     string    `json:"instance_id,omitempty"`
-	Name           string    `json:"name"`
-	Region         string    `json:"region"`
-	PublicIP       string    `json:"public_ip"`
-	WGPort         uint16    `json:"wg_port"`
-	WGPublicKey    string    `json:"wg_public_key"`
-	TunnelCIDR     string    `json:"tunnel_cidr"`
-	PortRangeStart uint16    `json:"port_range_start"`
-	PortRangeEnd   uint16    `json:"port_range_end"`
-	MaxTunnels     int       `json:"max_tunnels"`
-	RateLimitMbps  int       `json:"rate_limit_mbps,omitempty"`
-	IsPrivate      bool      `json:"is_private,omitempty"`
-	OwnerUsername  string    `json:"owner_username,omitempty"`
-	NodeToken      string    `json:"node_token,omitempty"`
-	ProbeURL       string    `json:"probe_url,omitempty"`
-	ActiveTunnels  int       `json:"active_tunnels"`
-	Online         bool      `json:"online"`
-	LastSeenAt     time.Time `json:"last_seen_at"`
+	NodeID                   string            `json:"node_id"`
+	InstanceID               string            `json:"instance_id,omitempty"`
+	Name                     string            `json:"name"`
+	Region                   string            `json:"region"`
+	PublicIP                 string            `json:"public_ip"`
+	WGPort                   uint16            `json:"wg_port"`
+	WGPublicKey              string            `json:"wg_public_key"`
+	TunnelCIDR               string            `json:"tunnel_cidr"`
+	PortRangeStart           uint16            `json:"port_range_start"`
+	PortRangeEnd             uint16            `json:"port_range_end"`
+	MaxTunnels               int               `json:"max_tunnels"`
+	RateLimitMbps            int               `json:"rate_limit_mbps,omitempty"`
+	IsPrivate                bool              `json:"is_private,omitempty"`
+	OwnerUsername            string            `json:"owner_username,omitempty"`
+	NodeToken                string            `json:"node_token,omitempty"`
+	ProbeURL                 string            `json:"probe_url,omitempty"`
+	ActiveTunnels            int               `json:"active_tunnels"`
+	Online                   bool              `json:"online"`
+	Status                   string            `json:"status,omitempty"`
+	IdleTimeoutSec           int               `json:"idle_timeout_sec"`
+	ClientOfflineTTLSec      int               `json:"client_offline_ttl_sec,omitempty"`
+	TrafficMode              string            `json:"traffic_mode,omitempty"`
+	MonthlyTrafficLimitBytes uint64            `json:"monthly_traffic_limit_bytes,omitempty"`
+	TrafficStats             *NodeTrafficStats `json:"traffic_stats,omitempty"`
+	TrafficExceeded          bool              `json:"traffic_exceeded,omitempty"`
+	TrafficResetSeq          uint64            `json:"traffic_reset_seq,omitempty"`
+	TrafficResetPending      bool              `json:"traffic_reset_pending,omitempty"`
+	TrafficResetRequestedAt  *time.Time        `json:"traffic_reset_requested_at,omitempty"`
+	CustomTemplatesEnabled   bool              `json:"custom_templates_enabled,omitempty"`
+	CustomTemplatesNote      string            `json:"custom_templates_note,omitempty"`
+	CustomGames              []gamespec.Spec   `json:"custom_games,omitempty"`
+	LastSeenAt               time.Time         `json:"last_seen_at"`
+}
+
+// Clone deep-copies mutable slices/pointers on NodeRecord.
+func (n NodeRecord) Clone() NodeRecord {
+	if n.TrafficStats != nil {
+		cp := *n.TrafficStats
+		n.TrafficStats = &cp
+	}
+	if n.TrafficResetRequestedAt != nil {
+		ts := *n.TrafficResetRequestedAt
+		n.TrafficResetRequestedAt = &ts
+	}
+	if n.CustomGames != nil {
+		cg := make([]gamespec.Spec, len(n.CustomGames))
+		for i, g := range n.CustomGames {
+			cg[i] = gamespec.CloneSpec(g)
+		}
+		n.CustomGames = cg
+	}
+	return n
 }
 
 // NodePublicView exposes safe node status for the portal and clients without leaking secrets.
 type NodePublicView struct {
-	NodeID         string    `json:"node_id"`
-	Name           string    `json:"name"`
-	Region         string    `json:"region"`
-	PublicIP       string    `json:"public_ip"`
-	PortRangeStart uint16    `json:"port_range_start"`
-	PortRangeEnd   uint16    `json:"port_range_end"`
-	MaxTunnels     int       `json:"max_tunnels"`
-	RateLimitMbps  int       `json:"rate_limit_mbps,omitempty"`
-	IsPrivate      bool      `json:"is_private,omitempty"`
-	OwnerUsername  string    `json:"owner_username,omitempty"`
-	CanManage      bool      `json:"can_manage,omitempty"`
-	ProbeURL       string    `json:"probe_url,omitempty"`
-	ActiveTunnels  int       `json:"active_tunnels"`
-	Online         bool      `json:"online"`
-	LastSeenAt     time.Time `json:"last_seen_at"`
+	NodeID                   string            `json:"node_id"`
+	Name                     string            `json:"name"`
+	Region                   string            `json:"region"`
+	PublicIP                 string            `json:"public_ip"`
+	PortRangeStart           uint16            `json:"port_range_start"`
+	PortRangeEnd             uint16            `json:"port_range_end"`
+	MaxTunnels               int               `json:"max_tunnels"`
+	RateLimitMbps            int               `json:"rate_limit_mbps,omitempty"`
+	IsPrivate                bool              `json:"is_private,omitempty"`
+	OwnerUsername            string            `json:"owner_username,omitempty"`
+	CanManage                bool              `json:"can_manage,omitempty"`
+	ProbeURL                 string            `json:"probe_url,omitempty"`
+	ActiveTunnels            int               `json:"active_tunnels"`
+	Online                   bool              `json:"online"`
+	Status                   string            `json:"status,omitempty"`
+	IdleTimeoutSec           int               `json:"idle_timeout_sec"`
+	ClientOfflineTTLSec      int               `json:"client_offline_ttl_sec,omitempty"`
+	TrafficMode              string            `json:"traffic_mode,omitempty"`
+	MonthlyTrafficLimitBytes uint64            `json:"monthly_traffic_limit_bytes,omitempty"`
+	TrafficStats             *NodeTrafficStats `json:"traffic_stats,omitempty"`
+	TrafficExceeded          bool              `json:"traffic_exceeded,omitempty"`
+	TrafficResetPending      bool              `json:"traffic_reset_pending,omitempty"`
+	CustomTemplatesEnabled   bool              `json:"custom_templates_enabled,omitempty"`
+	CustomTemplatesNote      string            `json:"custom_templates_note,omitempty"`
+	CustomGames              []gamespec.Spec   `json:"custom_games,omitempty"`
+	LastSeenAt               time.Time         `json:"last_seen_at"`
 }
 
-// NodeHeartbeatRequest reports relay health, stale tunnel IDs, and relay -> host RTT telemetry.
+// NodeHeartbeatRequest reports relay health, traffic telemetry, stale tunnel IDs, and RTTs.
 type NodeHeartbeatRequest struct {
-	InstanceID      string         `json:"instance_id,omitempty"`
-	ActivePeers     int            `json:"active_peers"`
-	StaleTunnelIDs  []string       `json:"stale_tunnel_ids,omitempty"`
-	TunnelLatencies map[string]int `json:"tunnel_latencies,omitempty"`
+	InstanceID             string            `json:"instance_id,omitempty"`
+	ActivePeers            int               `json:"active_peers"`
+	StaleTunnelIDs         []string          `json:"stale_tunnel_ids,omitempty"`
+	TunnelLatencies        map[string]int    `json:"tunnel_latencies,omitempty"`
+	Traffic                *NodeTrafficStats `json:"traffic,omitempty"`
+	TrafficExceeded        bool              `json:"traffic_exceeded,omitempty"`
+	AppliedTrafficResetSeq uint64            `json:"applied_traffic_reset_seq,omitempty"`
+}
+
+// ResetNodeTrafficResponse reports whether a traffic reset was queued or an offline node was cleaned up.
+type ResetNodeTrafficResponse struct {
+	Action          string `json:"action"` // "reset_scheduled" or "cleaned_offline_node"
+	NodeID          string `json:"node_id"`
+	CleanedTunnels  int    `json:"cleaned_tunnels,omitempty"`
+	TrafficResetSeq uint64 `json:"traffic_reset_seq,omitempty"`
+	Message         string `json:"message"`
 }
 
 // TunnelLease represents one allocated game host tunnel and its assigned ports.
@@ -194,11 +285,12 @@ type AllocateTunnelRequest struct {
 	ExcludePorts    []uint16 `json:"exclude_ports,omitempty"`
 }
 
-// AllocateTunnelResponse returns the allocated tunnel lease, release secret, and heartbeat period.
+// AllocateTunnelResponse returns the allocated tunnel lease, resolved game spec, release secret, and heartbeat period.
 type AllocateTunnelResponse struct {
-	Tunnel               TunnelLease `json:"tunnel"`
-	ControlToken         string      `json:"control_token,omitempty"`
-	HeartbeatIntervalSec int         `json:"heartbeat_interval_sec"`
+	Tunnel               TunnelLease   `json:"tunnel"`
+	GameSpec             gamespec.Spec `json:"game_spec,omitempty"`
+	ControlToken         string        `json:"control_token,omitempty"`
+	HeartbeatIntervalSec int           `json:"heartbeat_interval_sec"`
 }
 
 // TunnelHeartbeatResponse returns updated lease expiration after renewal.

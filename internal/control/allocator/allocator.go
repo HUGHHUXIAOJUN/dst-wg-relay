@@ -20,17 +20,18 @@ import (
 )
 
 var (
-	ErrNodeNotFound     = errors.New("node not found")
-	ErrNodeOffline      = errors.New("node is offline")
-	ErrNodeRevoked      = errors.New("node is revoked")
-	ErrInstanceReleased = errors.New("node instance was explicitly released")
-	ErrForbidden        = errors.New("forbidden")
-	ErrUnauthorized     = errors.New("unauthorized")
-	ErrTunnelNotFound   = errors.New("tunnel not found")
-	ErrQuotaExceeded    = errors.New("active tunnel quota exceeded")
-	ErrNodeCapacityFull = errors.New("node tunnel or port capacity exhausted")
-	ErrUnsupportedGame  = errors.New("unsupported game_id")
-	ErrInvalidArgument  = errors.New("invalid argument")
+	ErrNodeNotFound        = errors.New("node not found")
+	ErrNodeOffline         = errors.New("node is offline")
+	ErrNodeTrafficExceeded = errors.New("node monthly traffic limit exceeded")
+	ErrNodeRevoked         = errors.New("node is revoked")
+	ErrInstanceReleased    = errors.New("node instance was explicitly released")
+	ErrForbidden           = errors.New("forbidden")
+	ErrUnauthorized        = errors.New("unauthorized")
+	ErrTunnelNotFound      = errors.New("tunnel not found")
+	ErrQuotaExceeded       = errors.New("active tunnel quota exceeded")
+	ErrNodeCapacityFull    = errors.New("node tunnel or port capacity exhausted")
+	ErrUnsupportedGame     = errors.New("unsupported game_id")
+	ErrInvalidArgument     = errors.New("invalid argument")
 )
 
 const releasedInstanceRetention = 24 * time.Hour
@@ -100,14 +101,26 @@ func New(st store.Store, cfg Config) *Service {
 	}
 }
 
-// Games returns all configured game templates sorted by ID.
+// Games returns built-in default game templates sorted by ID.
 func (s *Service) Games() []gamespec.Spec {
-	out := make([]gamespec.Spec, 0, len(s.games))
-	for _, spec := range s.games {
-		out = append(out, spec)
+	return gamespec.SortedList(s.games)
+}
+
+// GamesForNode returns built-in templates merged with ONLY the specified node's custom templates.
+func (s *Service) GamesForNode(nodeID string, now time.Time) (merged []gamespec.Spec, custom []gamespec.Spec, note string, enabled bool, err error) {
+	st := s.store.Snapshot()
+	if _, revoked := st.RevokedNodes[nodeID]; revoked {
+		return nil, nil, "", false, ErrNodeNotFound
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out
+	node, ok := st.Nodes[nodeID]
+	if !ok {
+		return nil, nil, "", false, ErrNodeNotFound
+	}
+	if s.cfg.NodeEvictAfter > 0 && now.Sub(node.LastSeenAt) > s.cfg.NodeEvictAfter {
+		return nil, nil, "", false, ErrNodeNotFound
+	}
+	reg, acceptedCustom, _ := gamespec.MergeWithBuiltins(node.CustomGames)
+	return gamespec.SortedList(reg), acceptedCustom, node.CustomTemplatesNote, node.CustomTemplatesEnabled, nil
 }
 
 // RegisterNode creates or refreshes a relay node registration under actor/node credentials.
@@ -130,7 +143,7 @@ func (s *Service) RegisterNode(req proto.NodeRegisterRequest, creds NodeCreds, n
 		if reason, revoked := st.RevokedNodes[req.NodeID]; revoked {
 			return fmt.Errorf("%w: %s", ErrNodeRevoked, reason)
 		}
-		purgeExpiredLocked(st, now, s.cfg.NodeEvictAfter)
+		purgeExpiredLocked(st, now, s.cfg.NodeOfflineAfter, s.cfg.NodeEvictAfter)
 
 		existing, exists := st.Nodes[req.NodeID]
 		ownerUsername := existing.OwnerUsername
@@ -162,30 +175,51 @@ func (s *Service) RegisterNode(req proto.NodeRegisterRequest, creds NodeCreds, n
 			nodeTok = req.NodeToken
 		}
 
-		rec := proto.NodeRecord{
-			NodeID:         req.NodeID,
-			InstanceID:     instID,
-			Name:           req.Name,
-			Region:         req.Region,
-			PublicIP:       req.PublicIP,
-			WGPort:         req.WGPort,
-			WGPublicKey:    req.WGPublicKey,
-			TunnelCIDR:     req.TunnelCIDR,
-			PortRangeStart: req.PortRangeStart,
-			PortRangeEnd:   req.PortRangeEnd,
-			MaxTunnels:     req.MaxTunnels,
-			RateLimitMbps:  req.RateLimitMbps,
-			IsPrivate:      req.IsPrivate,
-			OwnerUsername:  ownerUsername,
-			NodeToken:      nodeTok,
-			ProbeURL:       req.ProbeURL,
-			Online:         true,
-			LastSeenAt:     now.UTC(),
+		_, acceptedCustomGames, _ := gamespec.MergeWithBuiltins(req.CustomGames)
+		var preservedTraffic *proto.NodeTrafficStats
+		if exists && existing.TrafficStats != nil {
+			cp := *existing.TrafficStats
+			preservedTraffic = &cp
 		}
+		trafficExceeded := exists && existing.TrafficExceeded && req.MonthlyTrafficLimitBytes > 0
+
+		rec := proto.NodeRecord{
+			NodeID:                   req.NodeID,
+			InstanceID:               instID,
+			Name:                     req.Name,
+			Region:                   req.Region,
+			PublicIP:                 req.PublicIP,
+			WGPort:                   req.WGPort,
+			WGPublicKey:              req.WGPublicKey,
+			TunnelCIDR:               req.TunnelCIDR,
+			PortRangeStart:           req.PortRangeStart,
+			PortRangeEnd:             req.PortRangeEnd,
+			MaxTunnels:               req.MaxTunnels,
+			RateLimitMbps:            req.RateLimitMbps,
+			IsPrivate:                req.IsPrivate,
+			OwnerUsername:            ownerUsername,
+			NodeToken:                nodeTok,
+			ProbeURL:                 req.ProbeURL,
+			Online:                   true,
+			IdleTimeoutSec:           req.IdleTimeoutSec,
+			ClientOfflineTTLSec:      req.ClientOfflineTTLSec,
+			TrafficMode:              req.TrafficMode,
+			MonthlyTrafficLimitBytes: req.MonthlyTrafficLimitBytes,
+			TrafficStats:             preservedTraffic,
+			TrafficExceeded:          trafficExceeded,
+			TrafficResetSeq:          existing.TrafficResetSeq,
+			TrafficResetPending:      existing.TrafficResetPending,
+			TrafficResetRequestedAt:  existing.TrafficResetRequestedAt,
+			CustomTemplatesEnabled:   req.CustomTemplatesEnabled || len(acceptedCustomGames) > 0 || req.CustomTemplatesNote != "",
+			CustomTemplatesNote:      req.CustomTemplatesNote,
+			CustomGames:              acceptedCustomGames,
+			LastSeenAt:               now.UTC(),
+		}
+		rec.Status = resolveNodeStatus(rec, now, s.cfg.NodeOfflineAfter)
 		st.Nodes[req.NodeID] = rec
 		rec.ActiveTunnels = countActiveTunnelsLocked(st, req.NodeID)
 		rec.NodeToken = ""
-		out = rec
+		out = rec.Clone()
 		return nil
 	})
 	return out, err
@@ -210,7 +244,7 @@ func (s *Service) HeartbeatNode(nodeID string, req proto.NodeHeartbeatRequest, c
 			deleteNodeAndTunnelsLocked(st, nodeID)
 			return fmt.Errorf("%w: %s", ErrNodeRevoked, reason)
 		}
-		purgeExpiredLocked(st, now, s.cfg.NodeEvictAfter)
+		purgeExpiredLocked(st, now, s.cfg.NodeOfflineAfter, s.cfg.NodeEvictAfter)
 		rec, ok := st.Nodes[nodeID]
 		if !ok {
 			return ErrNodeNotFound
@@ -225,30 +259,51 @@ func (s *Service) HeartbeatNode(nodeID string, req proto.NodeHeartbeatRequest, c
 			return ErrInstanceReleased
 		}
 
-		for _, tunID := range req.StaleTunnelIDs {
-			if tun, exists := st.Tunnels[tunID]; exists && tun.NodeID == nodeID {
-				delete(st.Tunnels, tunID)
-			}
-		}
 		nowUTC := now.UTC()
-		for tunID, rttMS := range req.TunnelLatencies {
-			if rttMS < 0 {
-				continue
-			}
-			if tun, exists := st.Tunnels[tunID]; exists && tun.NodeID == nodeID {
-				ms := rttMS
-				ts := nowUTC
-				tun.RelayToHostMS = &ms
-				tun.LatencyUpdatedAt = &ts
-				st.Tunnels[tunID] = tun
+		if req.Traffic != nil {
+			trCopy := *req.Traffic
+			rec.TrafficStats = &trCopy
+			if req.Traffic.LimitBytes > 0 {
+				rec.MonthlyTrafficLimitBytes = req.Traffic.LimitBytes
 			}
 		}
+		if rec.TrafficResetPending && req.AppliedTrafficResetSeq >= rec.TrafficResetSeq {
+			rec.TrafficResetPending = false
+			rec.TrafficResetRequestedAt = nil
+			rec.TrafficExceeded = req.TrafficExceeded
+		} else if !rec.TrafficResetPending {
+			rec.TrafficExceeded = req.TrafficExceeded
+		}
+
+		if rec.TrafficExceeded || req.TrafficExceeded {
+			deleteTunnelsForNodeLocked(st, nodeID)
+		} else {
+			for _, tunID := range req.StaleTunnelIDs {
+				if tun, exists := st.Tunnels[tunID]; exists && tun.NodeID == nodeID {
+					delete(st.Tunnels, tunID)
+				}
+			}
+			for tunID, rttMS := range req.TunnelLatencies {
+				if rttMS < 0 {
+					continue
+				}
+				if tun, exists := st.Tunnels[tunID]; exists && tun.NodeID == nodeID {
+					ms := rttMS
+					ts := nowUTC
+					tun.RelayToHostMS = &ms
+					tun.LatencyUpdatedAt = &ts
+					st.Tunnels[tunID] = tun
+				}
+			}
+		}
+
 		rec.LastSeenAt = nowUTC
 		rec.Online = true
+		rec.Status = resolveNodeStatus(rec, now, s.cfg.NodeOfflineAfter)
 		st.Nodes[nodeID] = rec
 		rec.ActiveTunnels = countActiveTunnelsLocked(st, nodeID)
 		rec.NodeToken = ""
-		out = rec
+		out = rec.Clone()
 		return nil
 	})
 	return out, err
@@ -260,28 +315,13 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 	if req.UserID == "" {
 		return proto.AllocateTunnelResponse{}, fmt.Errorf("%w: user_id is required", ErrInvalidArgument)
 	}
-	spec, ok := s.games[req.GameID]
-	if !ok {
-		return proto.AllocateTunnelResponse{}, ErrUnsupportedGame
-	}
-	shards := req.ShardCount
-	if shards <= 0 {
-		shards = spec.DefaultShardCount
-	}
-	if shards > spec.MaxShardCount {
-		return proto.AllocateTunnelResponse{}, fmt.Errorf("%w: shard_count exceeds max %d for %s", ErrInvalidArgument, spec.MaxShardCount, spec.ID)
-	}
 	if err := wgkey.ValidatePublicKey(req.ClientPublicKey); err != nil {
 		return proto.AllocateTunnelResponse{}, fmt.Errorf("%w: invalid client_public_key: %v", ErrInvalidArgument, err)
-	}
-	sessionKey := req.SessionKey
-	if sessionKey == "" {
-		sessionKey = "default:" + spec.ID
 	}
 
 	var resp proto.AllocateTunnelResponse
 	err := s.store.Update(func(st *store.State) error {
-		purgeExpiredLocked(st, now, s.cfg.NodeEvictAfter)
+		purgeExpiredLocked(st, now, s.cfg.NodeOfflineAfter, s.cfg.NodeEvictAfter)
 
 		node, ok := st.Nodes[req.NodeID]
 		if !ok {
@@ -292,6 +332,26 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 		}
 		if node.IsPrivate && !canAccessPrivateNode(node, actor) {
 			return ErrForbidden
+		}
+		if node.TrafficExceeded || node.TrafficResetPending {
+			return ErrNodeTrafficExceeded
+		}
+
+		nodeRegistry, _, _ := gamespec.MergeWithBuiltins(node.CustomGames)
+		spec, ok := nodeRegistry[req.GameID]
+		if !ok {
+			return ErrUnsupportedGame
+		}
+		shards := req.ShardCount
+		if shards <= 0 {
+			shards = spec.DefaultShardCount
+		}
+		if shards > spec.MaxShardCount {
+			return fmt.Errorf("%w: shard_count exceeds max %d for %s", ErrInvalidArgument, spec.MaxShardCount, spec.ID)
+		}
+		sessionKey := req.SessionKey
+		if sessionKey == "" {
+			sessionKey = "default:" + spec.ID
 		}
 
 		nowUTC := now.UTC()
@@ -311,6 +371,7 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 					st.Tunnels[id] = existing
 					resp = proto.AllocateTunnelResponse{
 						Tunnel:               sanitizeTunnelPublic(existing),
+						GameSpec:             gamespec.CloneSpec(spec),
 						ControlToken:         existing.ControlToken,
 						HeartbeatIntervalSec: s.cfg.HeartbeatIntervalSec,
 					}
@@ -391,6 +452,7 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 		st.Tunnels[tunID] = lease
 		resp = proto.AllocateTunnelResponse{
 			Tunnel:               sanitizeTunnelPublic(lease),
+			GameSpec:             gamespec.CloneSpec(spec),
 			ControlToken:         ctrlTok,
 			HeartbeatIntervalSec: s.cfg.HeartbeatIntervalSec,
 		}
@@ -403,7 +465,7 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 func (s *Service) RenewTunnel(tunnelID string, req proto.TunnelHeartbeatRequest, now time.Time) (proto.TunnelHeartbeatResponse, error) {
 	var resp proto.TunnelHeartbeatResponse
 	err := s.store.Update(func(st *store.State) error {
-		purgeExpiredLocked(st, now, s.cfg.NodeEvictAfter)
+		purgeExpiredLocked(st, now, s.cfg.NodeOfflineAfter, s.cfg.NodeEvictAfter)
 		tun, ok := st.Tunnels[tunnelID]
 		if !ok {
 			return ErrTunnelNotFound
@@ -504,12 +566,56 @@ func (s *Service) UnrevokeNode(nodeID string) error {
 	})
 }
 
+// ResetNodeTraffic queues a monthly traffic reset if the node is reachable,
+// or immediately cleans up an offline/unreachable node and any leftover tunnels.
+func (s *Service) ResetNodeTraffic(nodeID string, creds NodeCreds, now time.Time) (proto.ResetNodeTrafficResponse, error) {
+	var out proto.ResetNodeTrafficResponse
+	err := s.store.Update(func(st *store.State) error {
+		rec, ok := st.Nodes[nodeID]
+		if !ok {
+			return ErrNodeNotFound
+		}
+		if !canOperateNode(rec, creds) {
+			if !creds.Actor.Authenticated && creds.NodeToken == "" {
+				return ErrUnauthorized
+			}
+			return ErrForbidden
+		}
+
+		online := now.Sub(rec.LastSeenAt) <= s.cfg.NodeOfflineAfter
+		if !online {
+			cleaned := deleteNodeAndTunnelsLocked(st, nodeID)
+			out = proto.ResetNodeTrafficResponse{
+				Action:         "cleaned_offline_node",
+				NodeID:         nodeID,
+				CleanedTunnels: cleaned,
+				Message:        fmt.Sprintf("节点 %s 当前离线无法连接，已清理节点记录与 %d 个残留房间。", nodeID, cleaned),
+			}
+			return nil
+		}
+
+		rec.TrafficResetSeq++
+		rec.TrafficResetPending = true
+		ts := now.UTC()
+		rec.TrafficResetRequestedAt = &ts
+		st.Nodes[nodeID] = rec
+		out = proto.ResetNodeTrafficResponse{
+			Action:          "reset_scheduled",
+			NodeID:          nodeID,
+			TrafficResetSeq: rec.TrafficResetSeq,
+			Message:         fmt.Sprintf("已向节点 %s 下发流量重置指令（序号 #%d），节点将在数秒内恢复可用状态。", nodeID, rec.TrafficResetSeq),
+		}
+		return nil
+	})
+	return out, err
+}
+
 // SweepExpired removes expired tunnel leases and long-offline nodes (along with their orphan tunnels).
 func (s *Service) SweepExpired(now time.Time) (int, int) {
 	tunnelsRemoved := 0
 	nodesEvicted := 0
 	_ = s.store.Update(func(st *store.State) error {
-		tunnelsRemoved, nodesEvicted = purgeExpiredLocked(st, now, s.cfg.NodeEvictAfter)
+		tunnelsRemoved, nodesEvicted = purgeExpiredLocked(st, now, s.cfg.NodeOfflineAfter, s.cfg.NodeEvictAfter)
 		return nil
 	})
 	return tunnelsRemoved, nodesEvicted
@@ -543,6 +649,7 @@ func (s *Service) GetNodeSnapshot(nodeID string, creds NodeCreds, now time.Time)
 		return proto.NodeSnapshotResponse{}, ErrNodeNotFound
 	}
 	node.Online = now.Sub(node.LastSeenAt) <= s.cfg.NodeOfflineAfter
+	node.Status = resolveNodeStatus(node, now, s.cfg.NodeOfflineAfter)
 	node.NodeToken = ""
 
 	tunnels := make([]proto.TunnelLease, 0)
@@ -555,7 +662,7 @@ func (s *Service) GetNodeSnapshot(nodeID string, creds NodeCreds, now time.Time)
 	node.ActiveTunnels = len(tunnels)
 
 	return proto.NodeSnapshotResponse{
-		Node:        node,
+		Node:        node.Clone(),
 		Tunnels:     tunnels,
 		GeneratedAt: now.UTC(),
 	}, nil
@@ -599,26 +706,39 @@ func (s *Service) ListNodes(actor auth.Actor, scope string, now time.Time) []pro
 		}
 
 		online := now.Sub(node.LastSeenAt) <= s.cfg.NodeOfflineAfter
+		status := resolveNodeStatus(node, now, s.cfg.NodeOfflineAfter)
 		active := 0
 		if online {
 			active = activeByNode[node.NodeID]
 		}
+		cloned := node.Clone()
 		out = append(out, proto.NodePublicView{
-			NodeID:         node.NodeID,
-			Name:           node.Name,
-			Region:         node.Region,
-			PublicIP:       node.PublicIP,
-			PortRangeStart: node.PortRangeStart,
-			PortRangeEnd:   node.PortRangeEnd,
-			MaxTunnels:     node.MaxTunnels,
-			RateLimitMbps:  node.RateLimitMbps,
-			IsPrivate:      node.IsPrivate,
-			OwnerUsername:  node.OwnerUsername,
-			CanManage:      canManage,
-			ProbeURL:       node.ProbeURL,
-			ActiveTunnels:  active,
-			Online:         online,
-			LastSeenAt:     node.LastSeenAt,
+			NodeID:                   cloned.NodeID,
+			Name:                     cloned.Name,
+			Region:                   cloned.Region,
+			PublicIP:                 cloned.PublicIP,
+			PortRangeStart:           cloned.PortRangeStart,
+			PortRangeEnd:             cloned.PortRangeEnd,
+			MaxTunnels:               cloned.MaxTunnels,
+			RateLimitMbps:            cloned.RateLimitMbps,
+			IsPrivate:                cloned.IsPrivate,
+			OwnerUsername:            cloned.OwnerUsername,
+			CanManage:                canManage,
+			ProbeURL:                 cloned.ProbeURL,
+			ActiveTunnels:            active,
+			Online:                   online,
+			Status:                   status,
+			IdleTimeoutSec:           cloned.IdleTimeoutSec,
+			ClientOfflineTTLSec:      cloned.ClientOfflineTTLSec,
+			TrafficMode:              cloned.TrafficMode,
+			MonthlyTrafficLimitBytes: cloned.MonthlyTrafficLimitBytes,
+			TrafficStats:             cloned.TrafficStats,
+			TrafficExceeded:          cloned.TrafficExceeded,
+			TrafficResetPending:      cloned.TrafficResetPending,
+			CustomTemplatesEnabled:   cloned.CustomTemplatesEnabled,
+			CustomTemplatesNote:      cloned.CustomTemplatesNote,
+			CustomGames:              cloned.CustomGames,
+			LastSeenAt:               cloned.LastSeenAt,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
@@ -685,7 +805,7 @@ func subtleEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-func purgeExpiredLocked(st *store.State, now time.Time, nodeEvictAfter time.Duration) (int, int) {
+func purgeExpiredLocked(st *store.State, now time.Time, nodeOfflineAfter, nodeEvictAfter time.Duration) (int, int) {
 	tunnelsRemoved := 0
 	for id, tun := range st.Tunnels {
 		if !tun.ExpiresAt.After(now) {
@@ -695,12 +815,15 @@ func purgeExpiredLocked(st *store.State, now time.Time, nodeEvictAfter time.Dura
 	}
 
 	nodesEvicted := 0
-	if nodeEvictAfter > 0 {
-		for nodeID, node := range st.Nodes {
-			if now.Sub(node.LastSeenAt) > nodeEvictAfter {
-				tunnelsRemoved += deleteNodeAndTunnelsLocked(st, nodeID)
-				nodesEvicted++
-			}
+	for nodeID, node := range st.Nodes {
+		evictByDeadline := nodeEvictAfter > 0 && now.Sub(node.LastSeenAt) > nodeEvictAfter
+		evictUnreachableReset := node.TrafficResetPending &&
+			node.TrafficResetRequestedAt != nil &&
+			now.Sub(*node.TrafficResetRequestedAt) > nodeOfflineAfter &&
+			now.Sub(node.LastSeenAt) > nodeOfflineAfter
+		if evictByDeadline || evictUnreachableReset {
+			tunnelsRemoved += deleteNodeAndTunnelsLocked(st, nodeID)
+			nodesEvicted++
 		}
 	}
 
@@ -712,16 +835,30 @@ func purgeExpiredLocked(st *store.State, now time.Time, nodeEvictAfter time.Dura
 	return tunnelsRemoved, nodesEvicted
 }
 
-func deleteNodeAndTunnelsLocked(st *store.State, nodeID string) int {
-	delete(st.Nodes, nodeID)
-	removedTunnels := 0
+func resolveNodeStatus(node proto.NodeRecord, now time.Time, offlineAfter time.Duration) string {
+	if now.Sub(node.LastSeenAt) > offlineAfter {
+		return proto.NodeStatusOffline
+	}
+	if node.TrafficExceeded {
+		return proto.NodeStatusTrafficExceeded
+	}
+	return proto.NodeStatusOnline
+}
+
+func deleteTunnelsForNodeLocked(st *store.State, nodeID string) int {
+	removed := 0
 	for id, tun := range st.Tunnels {
 		if tun.NodeID == nodeID {
 			delete(st.Tunnels, id)
-			removedTunnels++
+			removed++
 		}
 	}
-	return removedTunnels
+	return removed
+}
+
+func deleteNodeAndTunnelsLocked(st *store.State, nodeID string) int {
+	delete(st.Nodes, nodeID)
+	return deleteTunnelsForNodeLocked(st, nodeID)
 }
 
 func countActiveTunnelsLocked(st *store.State, nodeID string) int {

@@ -10,6 +10,7 @@ import {
   probeRelayTCP,
   releaseNode,
   releaseTunnel,
+  resetNodeTraffic,
   setStoredToken,
   type AuthUser,
   type GameProfile,
@@ -77,9 +78,93 @@ const authPassword = ref('')
 const authError = ref('')
 const authBusy = ref(false)
 
-// 释放节点二次确认弹窗状态
+// 节点详情弹窗 & 释放确认弹窗
+const selectedNodeId = ref<string | null>(null)
+const selectedNode = computed<RelayNode | null>(() => {
+  if (!selectedNodeId.value) return null
+  return nodes.value.find((n) => n.node_id === selectedNodeId.value) ?? null
+})
+const selectedNodeTunnels = computed<TunnelLease[]>(() => {
+  if (!selectedNode.value) return []
+  return tunnels.value.filter((t) => t.node_id === selectedNode.value!.node_id)
+})
+
 const confirmReleaseTarget = ref<RelayNode | null>(null)
 const releasingNode = ref(false)
+const resettingTraffic = ref(false)
+
+// 启动命令生成器状态（折叠展示）
+const showCmdBuilder = ref(false)
+const cmdControlURL = ref(window.location.origin)
+const cmdNodeID = ref('')
+const cmdNodeName = ref('')
+const cmdRegion = ref('auto')
+const cmdPublicIP = ref('')
+const cmdPortStart = ref(20000)
+const cmdPortEnd = ref(21000)
+const cmdMaxTunnels = ref(20)
+const cmdRateMbps = ref(10)
+const cmdIdleTimeout = ref('never')
+const cmdTrafficMode = ref('auto')
+const cmdMonthlyLimitGB = ref(0)
+const cmdPrivate = ref(true)
+const cmdCustomTemplates = ref(false)
+const cmdCustomNote = ref('')
+
+const generatedRunCommand = computed(() => {
+  const token = currentUser.value?.enroll_token || '<你的EnrollToken>'
+  const ctrl = (cmdControlURL.value || '').trim() || '<控制面URL>'
+  const nid = (cmdNodeID.value || '').trim() || '<唯一节点ID，如 node-01，多节点不可重复>'
+  const name = (cmdNodeName.value || '').trim() || '<网页展示名称，如 广州BGP节点01>'
+  const region = (cmdRegion.value || '').trim() || 'auto'
+  const pubIP = (cmdPublicIP.value || '').trim() || '<中转机公网IP>'
+
+  const parts = [
+    'relay-agent run',
+    `--control ${quoteArg(ctrl)}`,
+    `--enroll-token ${quoteArg(token)}`,
+    `--node-id ${quoteArg(nid)}`,
+    `--name ${quoteArg(name)}`,
+    `--region ${quoteArg(region)}`,
+    `--public-ip ${quoteArg(pubIP)}`,
+    `--port-start ${cmdPortStart.value || 20000}`,
+    `--port-end ${cmdPortEnd.value || 21000}`,
+    `--max-tunnels ${cmdMaxTunnels.value || 20}`,
+    `--rate-mbps ${cmdRateMbps.value ?? 10}`,
+    `--idle-timeout ${quoteArg((cmdIdleTimeout.value || 'never').trim() || 'never')}`,
+    `--traffic-mode ${quoteArg(cmdTrafficMode.value || 'auto')}`,
+  ]
+  if (Number(cmdMonthlyLimitGB.value) > 0) {
+    parts.push(`--monthly-limit-gb ${Number(cmdMonthlyLimitGB.value)}`)
+  }
+  if (cmdPrivate.value) {
+    parts.push('--private')
+  }
+  if (cmdCustomTemplates.value) {
+    parts.push('--custom-templates-file /etc/dst-wg-relay/custom-games.json')
+    if (cmdCustomNote.value.trim()) {
+      parts.push(`--custom-templates-note ${quoteArg(cmdCustomNote.value.trim())}`)
+    }
+  }
+  parts.push('--dns-proxy')
+  return parts.join(' \\\n  ')
+})
+
+function quoteArg(v: string): string {
+  if (/^[a-zA-Z0-9._:/-]+$/.test(v)) {
+    return v
+  }
+  return `"${v.replace(/"/g, '\\"')}"`
+}
+
+async function copyText(text: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    noticeMsg.value = `已复制${label}`
+  } catch {
+    noticeMsg.value = `请手动全选复制${label}`
+  }
+}
 
 const manageableNodeIds = computed(() => {
   const set = new Set<string>()
@@ -182,6 +267,9 @@ async function refreshAll() {
     nodes.value = nodeList
     games.value = gameList
     tunnels.value = tunnelList
+    if (selectedNodeId.value && !activeIds.has(selectedNodeId.value)) {
+      selectedNodeId.value = null
+    }
     backendOnline.value = true
     void probeAllNodes(true)
   } catch (err) {
@@ -243,6 +331,9 @@ async function confirmReleaseNode() {
   releasingNode.value = true
   try {
     const res = await releaseNode(target.node_id)
+    if (selectedNodeId.value === target.node_id) {
+      selectedNodeId.value = null
+    }
     confirmReleaseTarget.value = null
     noticeMsg.value = `已释放节点 ${res.deleted_node}，并踢掉其名下 ${res.kicked_tunnels} 个房间；运行中的中转进程将自动停止转发并关闭开机自启。`
     await refreshAll()
@@ -251,6 +342,34 @@ async function confirmReleaseNode() {
     confirmReleaseTarget.value = null
   } finally {
     releasingNode.value = false
+  }
+}
+
+async function handleResetTraffic(node: RelayNode) {
+  if (resettingTraffic.value) return
+  if (!node.online) {
+    const ok = window.confirm(
+      `节点 ${node.name}（${node.node_id}）当前处于离线/无法连接状态，无法下发重置指令。确认直接清理该离线节点及其残留房间吗？`,
+    )
+    if (!ok) return
+  }
+  resettingTraffic.value = true
+  try {
+    const res = await resetNodeTraffic(node.node_id)
+    noticeMsg.value = res.message
+    if (res.action === 'cleaned_offline_node' && selectedNodeId.value === node.node_id) {
+      selectedNodeId.value = null
+    }
+    await refreshAll()
+    if (res.action === 'reset_scheduled') {
+      window.setTimeout(() => {
+        void refreshAll()
+      }, 5500)
+    }
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    resettingTraffic.value = false
   }
 }
 
@@ -280,6 +399,71 @@ function estimatedTotalMs(t: TunnelLease): number | null {
   return userHop + hostHop
 }
 
+function nodeStatusBadge(node: RelayNode): { label: string; cls: string } {
+  if (!node.online || node.status === 'offline') {
+    return { label: '离线', cls: 'badge-off' }
+  }
+  if (node.traffic_reset_pending) {
+    return { label: '流量重置中', cls: 'badge-warn' }
+  }
+  if (node.traffic_exceeded || node.status === 'traffic_exceeded') {
+    return { label: '流量超限暂停', cls: 'badge-warn' }
+  }
+  return { label: '在线', cls: 'badge-ok' }
+}
+
+function formatBytes(bytes?: number): string {
+  const b = bytes ?? 0
+  if (b < 1024) return `${b} B`
+  const kb = b / 1024
+  if (kb < 1024) return `${kb.toFixed(1)} KiB`
+  const mb = kb / 1024
+  if (mb < 1024) return `${mb.toFixed(1)} MiB`
+  const gb = mb / 1024
+  if (gb < 1024) return `${gb.toFixed(2)} GiB`
+  return `${(gb / 1024).toFixed(2)} TiB`
+}
+
+function formatRate(bps?: number): string {
+  const val = bps ?? 0
+  if (val < 1024) return `${val} B/s`
+  const kb = val / 1024
+  if (kb < 1024) return `${kb.toFixed(1)} KiB/s`
+  return `${(kb / 1024).toFixed(2)} MiB/s`
+}
+
+function formatIdleTimeout(sec?: number): string {
+  if (!sec || sec <= 0) {
+    return '永远不断开（支持 24h 挂机）'
+  }
+  if (sec < 60) return `${sec} 秒`
+  if (sec % 3600 === 0) return `${sec / 3600} 小时`
+  if (sec % 60 === 0) return `${sec / 60} 分钟`
+  return `${(sec / 60).toFixed(1)} 分钟`
+}
+
+function nodeMonthUsedBytes(node: RelayNode): number {
+  const st = node.traffic_stats
+  if (!st) return 0
+  return (st.month_rx_bytes ?? 0) + (st.month_tx_bytes ?? 0)
+}
+
+function nodeDayUsedBytes(node: RelayNode): number {
+  const st = node.traffic_stats
+  if (!st) return 0
+  return (st.day_rx_bytes ?? 0) + (st.day_tx_bytes ?? 0)
+}
+
+function nodeTrafficLimitBytes(node: RelayNode): number {
+  return node.traffic_stats?.limit_bytes || node.monthly_traffic_limit_bytes || 0
+}
+
+function nodeTrafficPercent(node: RelayNode): number {
+  const limit = nodeTrafficLimitBytes(node)
+  if (limit <= 0) return 0
+  return Math.min(100, Math.round((nodeMonthUsedBytes(node) / limit) * 1000) / 10)
+}
+
 onMounted(() => {
   void refreshAll()
 })
@@ -291,7 +475,7 @@ onMounted(() => {
       <div>
         <h1 class="title">DST-WG-Relay 公益游戏联机控制台</h1>
         <p class="subtitle">
-          无公网 IP 开服穿透 · 进服玩家零安装走官方大厅直连 · 支持公共节点与个人私有节点
+          无公网 IP 开服穿透 · 进服玩家零安装走官方大厅直连 · 点击任意节点查看详细信息与旗下房间
         </p>
       </div>
       <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px">
@@ -330,21 +514,116 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
       {{ noticeMsg }}
     </div>
 
-    <!-- 已登录用户展示个人 EnrollToken 与快速挂载节点命令 -->
+    <!-- 已登录用户展示个人 EnrollToken 与启动参数生成器 -->
     <section v-if="currentUser" class="info-banner">
-      <div>
-        <strong>节点接入凭证（EnrollToken）：</strong>
-        <span class="mono">{{ currentUser.enroll_token }}</span>
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px">
+        <div>
+          <strong>节点接入凭证（EnrollToken）：</strong>
+          <span class="mono">{{ currentUser.enroll_token }}</span>
+        </div>
+        <div style="display: flex; gap: 8px">
+          <button class="btn" @click="copyText(generatedRunCommand, '节点启动命令')">复制命令</button>
+          <button class="btn" @click="showCmdBuilder = !showCmdBuilder">
+            {{ showCmdBuilder ? '收起参数生成器 & 说明' : '展开参数生成器 & 说明' }}
+          </button>
+        </div>
       </div>
-      <div style="font-size: 12px; opacity: 0.9; margin-top: 4px">
-        添加私人节点（仅你自己的列表可见）或公共节点启动命令示例（参数在节点端启动时配置好，网页只保留释放）：
+
+      <div style="font-size: 12px; opacity: 0.9; margin-top: 6px">
+        添加节点启动命令（去掉 <span class="mono">--private</span> 即为所有人可见的公共节点；节点流量超限后可在详情内点击“重置流量”）：
       </div>
-      <pre class="code-block">relay-agent run --control &lt;控制面URL&gt; --enroll-token {{ currentUser.enroll_token }} --node-id my-node-1 --public-ip &lt;公网IP&gt; --rate-mbps 10 --max-tunnels 20 --private</pre>
+      <pre class="code-block">{{ generatedRunCommand }}</pre>
+
+      <div v-if="showCmdBuilder" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(52, 211, 153, 0.25)">
+        <div style="font-weight: 600; margin-bottom: 4px">可视化参数生成器（修改下方参数会实时更新上方命令）</div>
+        <div class="form-grid">
+          <label class="form-label">
+            控制面 URL（--control）
+            <input v-model="cmdControlURL" class="input" placeholder="http://1.95.127.5:8080" />
+          </label>
+          <label class="form-label">
+            唯一节点 ID（--node-id，多节点不可重复）
+            <input v-model="cmdNodeID" class="input" placeholder="如 node-gz-01" />
+          </label>
+          <label class="form-label">
+            网页展示名称（--name）
+            <input v-model="cmdNodeName" class="input" placeholder="如 广州电信公益节点01" />
+          </label>
+          <label class="form-label">
+            节点区域（--region，auto 自动识别）
+            <input v-model="cmdRegion" class="input" placeholder="auto 或 广州电信" />
+          </label>
+          <label class="form-label">
+            中转机公网 IP（--public-ip）
+            <input v-model="cmdPublicIP" class="input" placeholder="如 1.2.3.4" />
+          </label>
+          <label class="form-label">
+            开放起始端口（--port-start）
+            <input v-model.number="cmdPortStart" type="number" class="input" />
+          </label>
+          <label class="form-label">
+            开放结束端口（--port-end）
+            <input v-model.number="cmdPortEnd" type="number" class="input" />
+          </label>
+          <label class="form-label">
+            最大房间数（--max-tunnels）
+            <input v-model.number="cmdMaxTunnels" type="number" class="input" />
+          </label>
+          <label class="form-label">
+            单房限速 Mbps（--rate-mbps，0=不限）
+            <input v-model.number="cmdRateMbps" type="number" class="input" />
+          </label>
+          <label class="form-label">
+            无数据断流时间（--idle-timeout）
+            <select v-model="cmdIdleTimeout" class="input">
+              <option value="never">never（永远不断，支持24h挂机）</option>
+              <option value="10m">10m（10分钟无数据自动断流）</option>
+              <option value="30m">30m（30分钟无数据自动断流）</option>
+              <option value="1h">1h（1小时无数据自动断流）</option>
+            </select>
+          </label>
+          <label class="form-label">
+            流量统计模式（--traffic-mode）
+            <select v-model="cmdTrafficMode" class="input">
+              <option value="auto">auto（优先 vnstat，否则 /proc/net/dev）</option>
+              <option value="proc">proc（零依赖读取网卡计数）</option>
+              <option value="vnstat">vnstat（调用 vnstat --json）</option>
+              <option value="off">off（关闭监控）</option>
+            </select>
+          </label>
+          <label class="form-label">
+            月度流量上限 GiB（--monthly-limit-gb，0=不限）
+            <input v-model.number="cmdMonthlyLimitGB" type="number" step="0.5" min="0" class="input" />
+          </label>
+        </div>
+
+        <div style="display: flex; flex-wrap: wrap; gap: 16px; margin-top: 12px; font-size: 13px">
+          <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
+            <input v-model="cmdPrivate" type="checkbox" />
+            设为私有节点（--private，取消勾选即为公共节点）
+          </label>
+          <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
+            <input v-model="cmdCustomTemplates" type="checkbox" />
+            开启自定义游戏/IP分流模板（--custom-templates-file）
+          </label>
+        </div>
+
+        <label v-if="cmdCustomTemplates" class="form-label" style="margin-top: 8px; max-width: 520px">
+          自定义放行说明（--custom-templates-note，展示在节点详情里）
+          <input v-model="cmdCustomNote" class="input" placeholder="如：额外支持泰拉瑞亚/我的世界、放行某联机API IP" />
+        </label>
+
+        <div style="margin-top: 10px; font-size: 12px; color: #a7f3d0; line-height: 1.7">
+          <strong>常用补充参数：</strong>
+          <span class="mono">--custom-templates-url &lt;在线JSON地址&gt;</span>（在线拉取额外游戏/IP配置，按节点隔离）、
+          <span class="mono">--client-offline-ttl 3m</span>（开服客户端退出/失联后自动回收名额时间，始终生效）。
+        </div>
+      </div>
     </section>
 
     <!-- 节点列表视图切换 -->
     <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px">
-      <div style="display: flex; align-items: center; gap: 8px">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
         <strong style="font-size: 16px">中转节点列表</strong>
         <template v-if="currentUser">
           <button :class="['btn', nodeScope === 'usable' ? 'btn-active' : '']" @click="switchScope('usable')">
@@ -358,104 +637,62 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
           </button>
         </template>
         <span v-else style="font-size: 12px; color: var(--muted)">
-          当前为游客只读视图（仅展示公共节点；登录后可查看与释放自己的私有节点）
+          当前为游客只读视图（仅展示公共节点；登录后可查看与管理自己的私有节点）
         </span>
       </div>
+      <span style="font-size: 12px; color: var(--muted)">提示：点击任意节点行可展开详情、流量监控与该节点下的房间</span>
     </div>
 
-    <section class="grid">
-      <div v-for="node in nodes" :key="node.node_id" class="card">
-        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px">
-          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-            <strong>{{ node.name }}</strong>
-            <span :class="['badge', node.is_private ? 'badge-private' : 'badge-public']">
-              {{ node.is_private ? '私有节点' : '公共节点' }}
-            </span>
-          </div>
-          <span :class="['badge', node.online ? 'badge-ok' : 'badge-off']">
-            {{ node.online ? '在线' : '离线' }}
-          </span>
-        </div>
-
-        <div style="font-size: 13px; color: var(--muted); line-height: 1.85">
-          <div>节点 ID：<span class="mono">{{ node.node_id }}</span> · 区域：{{ node.region }}</div>
-          <div>公网入口：<span class="mono">{{ node.public_ip }}</span></div>
-          <div>开放端口池：<span class="mono">{{ node.port_range_start }}-{{ node.port_range_end }}</span></div>
-          <div>
-            容量与限流：<strong>{{ node.active_tunnels }}</strong> / {{ node.max_tunnels }} 房间 · 单房上限
-            <strong>{{ node.rate_limit_mbps || 10 }} Mbps</strong>
-          </div>
-          <div>
-            你 → 节点延迟（网页 TCP 参考）：
-            <strong class="mono">{{ node.online ? formatUserToRelay(node.node_id) : '离线' }}</strong>
-          </div>
-        </div>
-
-        <div v-if="node.can_manage" style="margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--panel-border); display: flex; justify-content: flex-end">
-          <button class="btn btn-danger" @click="confirmReleaseTarget = node">释放节点</button>
-        </div>
-      </div>
-
-      <div v-if="nodes.length === 0" class="card">
-        <h3>当前列表暂无节点</h3>
-        <p style="font-size: 13px; color: var(--muted)">
-          启动 <span class="mono">relay-agent run</span> 后，节点会自动上线；私有节点仅对所属登录账号可见。
-        </p>
-      </div>
-    </section>
-
+    <!-- 精简节点列表（仅展示名称 / 当前延迟 / 是否公共 / 是否在线状态 / 最右边释放） -->
     <section class="card" style="margin-bottom: 24px">
-      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px">
-        <h2 style="margin-bottom: 6px">活跃穿透房间（Tunnels）</h2>
-        <span style="font-size: 12px; color: var(--muted)">
-          提示：私有节点的房间仅对所属账号与管理员可见；两段延迟合计仅作理论参考
-        </span>
-      </div>
       <div style="overflow-x: auto">
         <table>
           <thead>
             <tr>
-              <th>隧道 ID</th>
-              <th>开服者</th>
-              <th>游戏</th>
-              <th>节点</th>
-              <th>玩家公网连入地址 / 端口组</th>
-              <th>中转 ↔ 房主</th>
-              <th>玩家预估总延迟（拆分）</th>
-              <th v-if="currentUser">管理操作</th>
+              <th>节点名称</th>
+              <th>当前延迟</th>
+              <th>节点类型</th>
+              <th>运行状态</th>
+              <th style="text-align: right">操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="t in tunnels" :key="t.id">
-              <td class="mono">{{ t.id }}</td>
-              <td>{{ t.user_id }}</td>
-              <td>{{ t.game_id }}</td>
-              <td class="mono">{{ t.node_id }}</td>
-              <td class="mono">{{ t.node_public_ip }}:[{{ t.ports.join(', ') }}]</td>
+            <tr
+              v-for="node in nodes"
+              :key="node.node_id"
+              class="node-row"
+              @click="selectedNodeId = node.node_id"
+            >
+              <td>
+                <strong>{{ node.name }}</strong>
+              </td>
               <td class="mono">
-                {{ typeof t.relay_to_host_ms === 'number' ? `${t.relay_to_host_ms} ms` : '待探测' }}
+                {{ node.online ? formatUserToRelay(node.node_id) : '离线' }}
               </td>
               <td>
-                <template v-if="estimatedTotalMs(t) !== null">
-                  <strong class="mono">{{ estimatedTotalMs(t) }} ms</strong>
-                  <div style="font-size: 11px; color: var(--muted)">
-                    你→中转 {{ userToRelayMs[t.node_id] }}ms + 中转→房主 {{ t.relay_to_host_ms }}ms
-                  </div>
-                </template>
-                <span v-else style="font-size: 12px; color: var(--muted)">
-                  {{ typeof t.relay_to_host_ms === 'number' ? `房主段 ${t.relay_to_host_ms}ms（待测本机→中转）` : '等待数据' }}
+                <span :class="['badge', node.is_private ? 'badge-private' : 'badge-public']">
+                  {{ node.is_private ? '私有节点' : '公共节点' }}
                 </span>
               </td>
-              <td v-if="currentUser">
-                <button v-if="canKickTunnel(t)" class="btn btn-danger" @click="handleReleaseTunnel(t.id)">
-                  踢出/释放
+              <td>
+                <span :class="['badge', nodeStatusBadge(node).cls]">
+                  {{ nodeStatusBadge(node).label }}
+                </span>
+              </td>
+              <td style="text-align: right; white-space: nowrap">
+                <button
+                  v-if="node.can_manage"
+                  class="btn btn-danger"
+                  @click.stop="confirmReleaseTarget = node"
+                >
+                  释放
                 </button>
-                <span v-else style="font-size: 12px; color: var(--muted)">无权操作</span>
+                <span v-else style="font-size: 12px; color: var(--muted)">查看详情</span>
               </td>
             </tr>
-            <tr v-if="tunnels.length === 0">
-              <td :colspan="currentUser ? 8 : 7" style="color: var(--muted); text-align: center; padding: 20px">
-                当前没有活跃隧道。运行 <span class="mono">host-client run --dry-run</span> 可体验一键申请与饥荒端口对齐。
+            <tr v-if="nodes.length === 0">
+              <td colspan="5" style="color: var(--muted); text-align: center; padding: 20px">
+                当前列表暂无节点。启动 <span class="mono">relay-agent run</span> 后会自动上线；私有节点仅对所属登录账号可见。
               </td>
             </tr>
           </tbody>
@@ -463,11 +700,19 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
       </div>
     </section>
 
+    <!-- 页面最底部：默认内置游戏分流模板 -->
     <section class="card">
-      <h2>支持的游戏分流模板</h2>
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 12px">
+        <h2 style="margin: 0">默认内置游戏分流模板</h2>
+        <span style="font-size: 12px; color: var(--muted)">
+          全平台所有节点默认自带且不可覆盖；单个节点如额外配置了自定义模板与放行 IP，请点击对应节点查看详情
+        </span>
+      </div>
       <div class="grid" style="margin-bottom: 0">
         <div v-for="g in games" :key="g.id" style="border: 1px solid var(--panel-border); border-radius: 8px; padding: 14px">
-          <div style="font-weight: 600; margin-bottom: 6px">{{ g.name }}</div>
+          <div style="font-weight: 600; margin-bottom: 6px">
+            {{ g.name }} <span class="mono" style="font-size: 12px; color: var(--muted)">({{ g.id }})</span>
+          </div>
           <div style="font-size: 13px; color: var(--muted); margin-bottom: 10px">{{ g.description }}</div>
           <div style="font-size: 12px; color: var(--muted)">
             <div>默认端口数：{{ g.default_shard_count }}（最多 {{ g.max_shard_count }}）</div>
@@ -476,6 +721,183 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
         </div>
       </div>
     </section>
+
+    <!-- 节点详情弹窗（完整信息 + 流量监控与重置 + 断流策略 + 自定义模板 + 旗下房间） -->
+    <div v-if="selectedNode" class="modal-backdrop" @click.self="selectedNodeId = null">
+      <div class="modal modal-wide">
+        <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+            <h3 style="margin: 0">{{ selectedNode.name }}</h3>
+            <span :class="['badge', selectedNode.is_private ? 'badge-private' : 'badge-public']">
+              {{ selectedNode.is_private ? '私有节点' : '公共节点' }}
+            </span>
+            <span :class="['badge', nodeStatusBadge(selectedNode).cls]">
+              {{ nodeStatusBadge(selectedNode).label }}
+            </span>
+          </div>
+          <button class="btn" @click="selectedNodeId = null">关闭</button>
+        </div>
+
+        <div class="detail-grid">
+          <div class="detail-box">
+            <div style="font-weight: 600; margin-bottom: 4px">基础与容量信息</div>
+            <div>节点 ID：<span class="mono">{{ selectedNode.node_id }}</span></div>
+            <div>区域位置：<strong>{{ selectedNode.region || '未设置' }}</strong></div>
+            <div>公网入口：<span class="mono">{{ selectedNode.public_ip }}</span></div>
+            <div>开放端口池：<span class="mono">{{ selectedNode.port_range_start }}-{{ selectedNode.port_range_end }}</span></div>
+            <div>
+              房间容量：<strong>{{ selectedNode.active_tunnels }}</strong> / {{ selectedNode.max_tunnels }} ·
+              单房上限 <strong>{{ selectedNode.rate_limit_mbps || 10 }} Mbps</strong>
+            </div>
+            <div>你 → 节点延迟：<strong class="mono">{{ selectedNode.online ? formatUserToRelay(selectedNode.node_id) : '离线' }}</strong></div>
+          </div>
+
+          <div class="detail-box">
+            <div style="font-weight: 600; margin-bottom: 4px">断流策略与自定义模板</div>
+            <div>
+              无数据自动断开：<strong>{{ formatIdleTimeout(selectedNode.idle_timeout_sec) }}</strong>
+            </div>
+            <div>
+              客户端退出清理：<strong>{{ formatIdleTimeout(selectedNode.client_offline_ttl_sec || 180) }}</strong>（始终生效）
+            </div>
+            <div style="margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--panel-border)">
+              自定义分流模板：
+              <span :class="['badge', selectedNode.custom_templates_enabled ? 'badge-ok' : 'badge-public']">
+                {{ selectedNode.custom_templates_enabled ? '已开启' : '未开启（默认模板）' }}
+              </span>
+            </div>
+            <div v-if="selectedNode.custom_templates_note" style="margin-top: 4px; color: #d1fae5">
+              放行说明：{{ selectedNode.custom_templates_note }}
+            </div>
+          </div>
+
+          <div class="detail-box">
+            <div style="font-weight: 600; margin-bottom: 4px">
+              节点流量监控
+              <span class="mono" style="font-size: 11px; color: var(--muted)">
+                ({{ selectedNode.traffic_stats?.source || selectedNode.traffic_mode || 'auto' }})
+              </span>
+            </div>
+            <template v-if="(selectedNode.traffic_stats?.source || selectedNode.traffic_mode) === 'off'">
+              <div style="color: var(--muted)">该节点已关闭流量统计（--traffic-mode off）。</div>
+            </template>
+            <template v-else>
+              <div>
+                实时速率：下行 <span class="mono">{{ formatRate(selectedNode.traffic_stats?.rx_rate_bps) }}</span> ·
+                上行 <span class="mono">{{ formatRate(selectedNode.traffic_stats?.tx_rate_bps) }}</span>
+              </div>
+              <div>今日已用：<strong class="mono">{{ formatBytes(nodeDayUsedBytes(selectedNode)) }}</strong></div>
+              <div>本月已用：<strong class="mono">{{ formatBytes(nodeMonthUsedBytes(selectedNode)) }}</strong></div>
+              <div v-if="nodeTrafficLimitBytes(selectedNode) > 0">
+                月度限额：<span class="mono">{{ formatBytes(nodeTrafficLimitBytes(selectedNode)) }}</span>（{{ nodeTrafficPercent(selectedNode) }}%）
+                <div class="progress-track">
+                  <div
+                    :class="['progress-fill', selectedNode.traffic_exceeded ? 'exceeded' : '']"
+                    :style="{ width: `${nodeTrafficPercent(selectedNode)}%` }"
+                  />
+                </div>
+              </div>
+              <div v-else style="color: var(--muted)">月度限额：不限制</div>
+            </template>
+          </div>
+        </div>
+
+        <!-- 若该节点开启并加载了自定义游戏/服务模板，显示明细 -->
+        <div
+          v-if="selectedNode.custom_games && selectedNode.custom_games.length > 0"
+          style="margin-bottom: 16px; border: 1px solid var(--panel-border); border-radius: 8px; padding: 12px; background: rgba(3, 7, 18, 0.55)"
+        >
+          <div style="font-weight: 600; margin-bottom: 8px; font-size: 13px">本节点额外启用的自定义模板（仅对当前节点生效）</div>
+          <div v-for="cg in selectedNode.custom_games" :key="cg.id" style="font-size: 12px; color: var(--muted); padding: 6px 0; border-top: 1px solid var(--panel-border)">
+            <strong style="color: var(--text)">{{ cg.name }}</strong>
+            <span class="mono"> ({{ cg.id }})</span>
+            <span v-if="cg.description"> — {{ cg.description }}</span>
+            <div>
+              进程：<span class="mono">{{ (cg.process_names || []).join(', ') || '无' }}</span> ·
+              端口数：{{ cg.default_shard_count }}~{{ cg.max_shard_count }}
+            </div>
+            <div v-if="cg.allowed_domain_suffixes?.length">
+              放行域名：<span class="mono">{{ cg.allowed_domain_suffixes.join(', ') }}</span>
+            </div>
+            <div v-if="cg.allowed_cidrs?.length">
+              放行固定 IP/网段：<span class="mono">{{ cg.allowed_cidrs.join(', ') }}</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 挂载在该节点下的活跃房间 -->
+        <div>
+          <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px">
+            <strong style="font-size: 14px">挂载在该节点下的活跃房间（{{ selectedNodeTunnels.length }}）</strong>
+            <span style="font-size: 12px; color: var(--muted)">总延迟 = 你→中转 + 中转→房主（仅作理论参考）</span>
+          </div>
+          <div style="overflow-x: auto">
+            <table>
+              <thead>
+                <tr>
+                  <th>隧道 ID</th>
+                  <th>开服者</th>
+                  <th>游戏</th>
+                  <th>玩家公网连入地址 / 端口组</th>
+                  <th>中转 ↔ 房主</th>
+                  <th>预估总延迟</th>
+                  <th v-if="currentUser">管理</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="t in selectedNodeTunnels" :key="t.id">
+                  <td class="mono">{{ t.id }}</td>
+                  <td>{{ t.user_id }}</td>
+                  <td>{{ t.game_id }}</td>
+                  <td class="mono">{{ t.node_public_ip }}:[{{ t.ports.join(', ') }}]</td>
+                  <td class="mono">
+                    {{ typeof t.relay_to_host_ms === 'number' ? `${t.relay_to_host_ms} ms` : '待探测' }}
+                  </td>
+                  <td>
+                    <template v-if="estimatedTotalMs(t) !== null">
+                      <strong class="mono">{{ estimatedTotalMs(t) }} ms</strong>
+                      <div style="font-size: 11px; color: var(--muted)">
+                        你→中转 {{ userToRelayMs[t.node_id] }}ms + 中转→房主 {{ t.relay_to_host_ms }}ms
+                      </div>
+                    </template>
+                    <span v-else style="font-size: 12px; color: var(--muted)">
+                      {{ typeof t.relay_to_host_ms === 'number' ? `房主段 ${t.relay_to_host_ms}ms（待测本机→中转）` : '等待数据' }}
+                    </span>
+                  </td>
+                  <td v-if="currentUser">
+                    <button v-if="canKickTunnel(t)" class="btn btn-danger" @click="handleReleaseTunnel(t.id)">
+                      踢出/释放
+                    </button>
+                    <span v-else style="font-size: 12px; color: var(--muted)">无权操作</span>
+                  </td>
+                </tr>
+                <tr v-if="selectedNodeTunnels.length === 0">
+                  <td :colspan="currentUser ? 7 : 6" style="color: var(--muted); text-align: center; padding: 16px">
+                    当前该节点下没有活跃房间。
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div
+          v-if="selectedNode.can_manage"
+          style="margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--panel-border); display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px"
+        >
+          <button
+            class="btn btn-primary"
+            :disabled="resettingTraffic"
+            @click="handleResetTraffic(selectedNode)"
+          >
+            {{ resettingTraffic ? '处理中...' : selectedNode.online ? '重置流量（使节点恢复/清零）' : '节点已离线 · 清理记录' }}
+          </button>
+          <button class="btn btn-danger" @click="confirmReleaseTarget = selectedNode">
+            释放节点
+          </button>
+        </div>
+      </div>
+    </div>
 
     <!-- 登录 / 注册弹窗 -->
     <div v-if="showAuthModal" class="modal-backdrop" @click.self="showAuthModal = false">

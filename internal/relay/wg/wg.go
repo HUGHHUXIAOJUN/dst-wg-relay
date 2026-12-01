@@ -149,6 +149,9 @@ type DryRunManager struct {
 
 // NewDryRunManager creates an in-memory WireGuard manager.
 func NewDryRunManager(logger *slog.Logger) *DryRunManager {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &DryRunManager{
 		logger: logger,
 		peers:  make(map[string]PeerSpec),

@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestInstanceIsolationHelpers(t *testing.T) {
 	app, svc := resolveInstanceNames("")
@@ -52,5 +55,31 @@ func TestExtractInstanceFlag(t *testing.T) {
 		if got != tc.want || found != tc.found {
 			t.Fatalf("extractInstanceFlag(%v) = (%q, %v), want (%q, %v)", tc.args, got, found, tc.want, tc.found)
 		}
+	}
+}
+
+func TestParseIdleTimeoutAndMonthlyLimit(t *testing.T) {
+	for _, never := range []string{"", "never", "forever", "0", "off", "NEVER"} {
+		d, err := parseIdleTimeout(never)
+		if err != nil || d != 0 {
+			t.Fatalf("parseIdleTimeout(%q) = (%v, %v), want (0, nil)", never, d, err)
+		}
+	}
+	d, err := parseIdleTimeout("10m")
+	if err != nil || d != 10*time.Minute {
+		t.Fatalf("parseIdleTimeout(10m) = (%v, %v)", d, err)
+	}
+	if _, err := parseIdleTimeout("-5m"); err == nil {
+		t.Fatalf("expected error for negative idle timeout")
+	}
+
+	if b, err := monthlyLimitBytesFromGB(0); err != nil || b != 0 {
+		t.Fatalf("expected 0 limit, got %d err=%v", b, err)
+	}
+	if b, err := monthlyLimitBytesFromGB(1.5); err != nil || b != 1610612736 {
+		t.Fatalf("expected 1.5 GiB = 1610612736, got %d err=%v", b, err)
+	}
+	if _, err := monthlyLimitBytesFromGB(-1); err == nil {
+		t.Fatalf("expected error for negative monthly limit")
 	}
 }

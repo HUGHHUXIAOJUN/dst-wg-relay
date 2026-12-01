@@ -1,5 +1,5 @@
 // Package agent coordinates node registration, heartbeat telemetry, snapshot reconciliation,
-// idle WireGuard peer eviction, and 410-Gone self-teardown on explicit node release.
+// idle/offline tunnel cleanup, traffic quota enforcement, custom template loading, and 410-Gone teardown.
 package agent
 
 import (
@@ -23,8 +23,11 @@ import (
 	"dst-wg-relay/internal/relay/nft"
 	"dst-wg-relay/internal/relay/probe"
 	"dst-wg-relay/internal/relay/qos"
+	"dst-wg-relay/internal/relay/traffic"
 	"dst-wg-relay/internal/relay/wg"
 )
+
+const idleMinDataDeltaBytes = 512
 
 // Config defines relay node runtime behavior and upstream Control Plane address.
 type Config struct {
@@ -34,29 +37,37 @@ type Config struct {
 	Node              proto.NodeRegisterRequest
 	SyncInterval      time.Duration
 	ProbeInterval     time.Duration
-	StaleHandshakeTTL time.Duration
+	StaleHandshakeTTL time.Duration // Backward-compatible alias for ClientOfflineTTL
+	ClientOfflineTTL  time.Duration // Always-on offline/exited client detection TTL (default 3m)
+	IdleTimeout       time.Duration // Optional no-business-traffic idle kick (0 = never)
 	PeerRateMbps      int
 	EnableDNSProxy    bool
 	DNSListenAddr     string
 	UpstreamDNS       string
 	ProbeListenAddr   string
 	Prober            probe.HostProber
+	TrafficTracker    *traffic.Tracker
+	TemplateLoader    *TemplateLoader
 	OnReleased        func() // Called after flushing rules when control plane returns 410 Gone
 	Logger            *slog.Logger
 }
 
 // RuntimeStatus summarizes current node health for `relay-agent status`.
 type RuntimeStatus struct {
-	NodeID        string            `json:"node_id"`
-	InstanceID    string            `json:"instance_id"`
-	IsPrivate     bool              `json:"is_private"`
-	RateLimitMbps int               `json:"rate_limit_mbps"`
-	Registered    bool              `json:"registered"`
-	ActiveTunnels int               `json:"active_tunnels"`
-	Tunnels       []TunnelSummary   `json:"tunnels,omitempty"`
-	LatenciesMS   map[string]int    `json:"latencies_ms,omitempty"`
-	LastSyncAt    time.Time         `json:"last_sync_at"`
-	LastError     string            `json:"last_error,omitempty"`
+	NodeID                 string                  `json:"node_id"`
+	InstanceID             string                  `json:"instance_id"`
+	IsPrivate              bool                    `json:"is_private"`
+	RateLimitMbps          int                     `json:"rate_limit_mbps"`
+	IdleTimeoutSec         int                     `json:"idle_timeout_sec"`
+	CustomTemplatesEnabled bool                    `json:"custom_templates_enabled"`
+	TrafficExceeded        bool                    `json:"traffic_exceeded"`
+	Traffic                *proto.NodeTrafficStats `json:"traffic,omitempty"`
+	Registered             bool                    `json:"registered"`
+	ActiveTunnels          int                     `json:"active_tunnels"`
+	Tunnels                []TunnelSummary         `json:"tunnels,omitempty"`
+	LatenciesMS            map[string]int          `json:"latencies_ms,omitempty"`
+	LastSyncAt             time.Time               `json:"last_sync_at"`
+	LastError              string                  `json:"last_error,omitempty"`
 }
 
 // TunnelSummary shows concise live room mapping status on this relay node.
@@ -68,26 +79,33 @@ type TunnelSummary struct {
 	Ports      []uint16 `json:"ports"`
 }
 
+type peerActivity struct {
+	lastBytes    uint64
+	lastActiveAt time.Time
+}
+
 // Agent runs the control loop for one relay server.
 type Agent struct {
-	cfg            Config
-	wgMgr          wg.Manager
-	nftMgr         nft.Manager
-	qosMgr         qos.Manager
-	prober         probe.HostProber
-	client         *http.Client
-	games          map[string]gamespec.Spec
-	lastReg        bool
-	regFailures    int
-	nextRegAttempt time.Time
-	lastProbeAt    time.Time
-	latencies      map[string]int
+	cfg             Config
+	wgMgr           wg.Manager
+	nftMgr          nft.Manager
+	qosMgr          qos.Manager
+	prober          probe.HostProber
+	client          *http.Client
+	games           map[string]gamespec.Spec
+	lastReg         bool
+	regFailures     int
+	nextRegAttempt  time.Time
+	lastProbeAt     time.Time
+	latencies       map[string]int
+	peerActivity    map[string]peerActivity
+	trafficExceeded bool
 
 	statusMu sync.RWMutex
 	status   RuntimeStatus
 }
 
-// New constructs a relay Agent wired to wg, nft, qos, and latency probe backends.
+// New constructs a relay Agent wired to wg, nft, qos, traffic tracker, template loader, and latency probe backends.
 func New(cfg Config, wgMgr wg.Manager, nftMgr nft.Manager, qosMgr qos.Manager) *Agent {
 	if cfg.SyncInterval <= 0 {
 		cfg.SyncInterval = 5 * time.Second
@@ -95,31 +113,54 @@ func New(cfg Config, wgMgr wg.Manager, nftMgr nft.Manager, qosMgr qos.Manager) *
 	if cfg.ProbeInterval <= 0 {
 		cfg.ProbeInterval = 15 * time.Second
 	}
-	if cfg.StaleHandshakeTTL <= 0 {
-		cfg.StaleHandshakeTTL = 5 * time.Minute
+	if cfg.ClientOfflineTTL <= 0 {
+		if cfg.StaleHandshakeTTL > 0 {
+			cfg.ClientOfflineTTL = cfg.StaleHandshakeTTL
+		} else {
+			cfg.ClientOfflineTTL = 3 * time.Minute
+		}
+	}
+	if cfg.IdleTimeout < 0 {
+		cfg.IdleTimeout = 0
 	}
 	if cfg.PeerRateMbps <= 0 {
 		cfg.PeerRateMbps = 10
 	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+
 	cfg.Node.RateLimitMbps = cfg.PeerRateMbps
+	cfg.Node.IdleTimeoutSec = int(cfg.IdleTimeout.Seconds())
+	cfg.Node.ClientOfflineTTLSec = int(cfg.ClientOfflineTTL.Seconds())
 	if cfg.Node.NodeToken == "" && cfg.NodeToken != "" {
 		cfg.Node.NodeToken = cfg.NodeToken
 	}
 
+	if cfg.TemplateLoader != nil {
+		enabled, note, custom, _ := cfg.TemplateLoader.Snapshot()
+		cfg.Node.CustomTemplatesEnabled = enabled
+		cfg.Node.CustomTemplatesNote = note
+		cfg.Node.CustomGames = custom
+	}
+
 	return &Agent{
-		cfg:       cfg,
-		wgMgr:     wgMgr,
-		nftMgr:    nftMgr,
-		qosMgr:    qosMgr,
-		prober:    cfg.Prober,
-		client:    &http.Client{Timeout: 8 * time.Second},
-		games:     gamespec.DefaultRegistry(),
-		latencies: make(map[string]int),
+		cfg:          cfg,
+		wgMgr:        wgMgr,
+		nftMgr:       nftMgr,
+		qosMgr:       qosMgr,
+		prober:       cfg.Prober,
+		client:       &http.Client{Timeout: 8 * time.Second},
+		games:        gamespec.DefaultRegistry(),
+		latencies:    make(map[string]int),
+		peerActivity: make(map[string]peerActivity),
 		status: RuntimeStatus{
-			NodeID:        cfg.Node.NodeID,
-			InstanceID:    cfg.Node.InstanceID,
-			IsPrivate:     cfg.Node.IsPrivate,
-			RateLimitMbps: cfg.PeerRateMbps,
+			NodeID:                 cfg.Node.NodeID,
+			InstanceID:             cfg.Node.InstanceID,
+			IsPrivate:              cfg.Node.IsPrivate,
+			RateLimitMbps:          cfg.PeerRateMbps,
+			IdleTimeoutSec:         cfg.Node.IdleTimeoutSec,
+			CustomTemplatesEnabled: cfg.Node.CustomTemplatesEnabled,
 		},
 	}
 }
@@ -129,6 +170,10 @@ func (a *Agent) StatusSnapshot() RuntimeStatus {
 	a.statusMu.RLock()
 	defer a.statusMu.RUnlock()
 	cp := a.status
+	if a.status.Traffic != nil {
+		trCopy := *a.status.Traffic
+		cp.Traffic = &trCopy
+	}
 	cp.LatenciesMS = maps.Clone(a.status.LatenciesMS)
 	if len(a.status.Tunnels) > 0 {
 		cp.Tunnels = append([]TunnelSummary(nil), a.status.Tunnels...)
@@ -136,11 +181,20 @@ func (a *Agent) StatusSnapshot() RuntimeStatus {
 	return cp
 }
 
-// Run starts base firewall rules, optional DNS whitelist proxy, /ping probe server,
+// Run starts base firewall rules, custom static CIDRs, optional DNS whitelist proxy, /ping probe server,
 // and periodic reconciliation until ctx cancels, node is revoked, or portal releases the instance.
 func (a *Agent) Run(ctx context.Context) error {
+	if a.cfg.TemplateLoader != nil {
+		if a.cfg.TemplateLoader.ReloadIfDue(ctx, time.Now()) {
+			a.refreshTemplateNodeFields()
+		}
+	}
+
 	if err := a.nftMgr.EnsureBase(ctx); err != nil {
 		return fmt.Errorf("ensure base nftables: %w", err)
+	}
+	if err := a.syncStaticEgressCIDRs(ctx); err != nil {
+		a.cfg.Logger.Warn("initial static egress cidr sync failed", "err", err)
 	}
 
 	if a.cfg.EnableDNSProxy {
@@ -155,7 +209,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		dnsSrv := dnsproxy.New(dnsproxy.Config{
 			ListenAddr:   listen,
 			UpstreamAddr: a.cfg.UpstreamDNS,
-			IsAllowed:    a.isDomainAllowedByAnyGame,
+			IsAllowed:    a.isDomainAllowed,
 			OnResolved: func(c context.Context, _ string, ips []netip.Addr, ttl time.Duration) error {
 				return a.nftMgr.AllowEgressIPs(c, ips, ttl)
 			},
@@ -214,10 +268,26 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 }
 
-// ReconcileOnce sends node heartbeat, pulls active tunnels snapshot, and reconciles local data plane.
+// ReconcileOnce reloads custom templates if due, samples traffic limits, sends node heartbeat,
+// pulls active tunnels snapshot, and reconciles local data plane.
 func (a *Agent) ReconcileOnce(ctx context.Context) error {
+	return a.reconcileAt(ctx, time.Now().UTC())
+}
+
+func (a *Agent) reconcileAt(ctx context.Context, now time.Time) error {
+	if a.cfg.TemplateLoader != nil && a.cfg.TemplateLoader.ReloadIfDue(ctx, now) {
+		a.refreshTemplateNodeFields()
+		if err := a.syncStaticEgressCIDRs(ctx); err != nil {
+			a.cfg.Logger.Warn("sync updated static egress cidrs failed", "err", err)
+		}
+		if a.lastReg {
+			if err := a.registerNode(ctx); err != nil {
+				a.cfg.Logger.Warn("re-register node after template update failed", "err", err)
+			}
+		}
+	}
+
 	if !a.lastReg {
-		now := time.Now()
 		if !a.nextRegAttempt.IsZero() && now.Before(a.nextRegAttempt) {
 			return nil
 		}
@@ -232,6 +302,43 @@ func (a *Agent) ReconcileOnce(ctx context.Context) error {
 		}
 	}
 
+	var (
+		trafficPtr      *proto.NodeTrafficStats
+		trafficExceeded bool
+		appliedResetSeq uint64
+	)
+	if a.cfg.TrafficTracker != nil {
+		appliedResetSeq = a.cfg.TrafficTracker.ResetSeq()
+		trStats := a.cfg.TrafficTracker.Sample(ctx, now)
+		trafficPtr = &trStats
+		trafficExceeded = trStats.Exceeded
+	}
+
+	if trafficExceeded {
+		if !a.trafficExceeded {
+			a.cfg.Logger.Warn("monthly traffic limit exceeded; suspending data plane forwarding until reset",
+				"node_id", a.cfg.Node.NodeID,
+				"used_bytes", trafficPtr.MonthRxBytes+trafficPtr.MonthTxBytes,
+				"limit_bytes", trafficPtr.LimitBytes,
+			)
+			a.trafficExceeded = true
+			a.cleanupDataPlane()
+		}
+		hbResp, err := a.sendHeartbeat(ctx, 0, nil, nil, trafficPtr, true, appliedResetSeq)
+		if err != nil {
+			return err
+		}
+		if a.applyTrafficResetIfNeeded(ctx, hbResp.TrafficResetSeq, now, &trafficPtr, &trafficExceeded, &appliedResetSeq) {
+			if _, err := a.sendHeartbeat(ctx, 0, nil, nil, trafficPtr, trafficExceeded, appliedResetSeq); err != nil {
+				return err
+			}
+		}
+		if trafficExceeded {
+			a.updateStatusSnapshot(nil, nil, trafficPtr, true)
+			return nil
+		}
+	}
+
 	stats, err := a.wgMgr.ListPeerStats(ctx)
 	if err != nil {
 		return fmt.Errorf("read peer stats: %w", err)
@@ -242,10 +349,24 @@ func (a *Agent) ReconcileOnce(ctx context.Context) error {
 		return err
 	}
 
-	staleIDs := detectStaleTunnels(snap.Tunnels, stats, time.Now().UTC(), a.cfg.StaleHandshakeTTL)
-	latencies := a.measureTunnelLatencies(ctx, snap.Tunnels, staleIDs, time.Now().UTC())
-	if err := a.sendHeartbeat(ctx, len(stats), staleIDs, latencies); err != nil {
+	if a.applyTrafficResetIfNeeded(ctx, snap.Node.TrafficResetSeq, now, &trafficPtr, &trafficExceeded, &appliedResetSeq) {
+		if trafficExceeded {
+			a.trafficExceeded = true
+			a.cleanupDataPlane()
+			_, _ = a.sendHeartbeat(ctx, 0, nil, nil, trafficPtr, true, appliedResetSeq)
+			a.updateStatusSnapshot(nil, nil, trafficPtr, true)
+			return nil
+		}
+	}
+
+	staleIDs := a.detectStaleTunnels(snap.Tunnels, stats, now)
+	latencies := a.measureTunnelLatencies(ctx, snap.Tunnels, staleIDs, now)
+	hbResp, err := a.sendHeartbeat(ctx, len(stats), staleIDs, latencies, trafficPtr, false, appliedResetSeq)
+	if err != nil {
 		return err
+	}
+	if a.applyTrafficResetIfNeeded(ctx, hbResp.TrafficResetSeq, now, &trafficPtr, &trafficExceeded, &appliedResetSeq) {
+		_, _ = a.sendHeartbeat(ctx, len(stats), nil, latencies, trafficPtr, trafficExceeded, appliedResetSeq)
 	}
 
 	staleSet := make(map[string]struct{}, len(staleIDs))
@@ -294,15 +415,74 @@ func (a *Agent) ReconcileOnce(ctx context.Context) error {
 		return fmt.Errorf("sync qos limits: %w", err)
 	}
 
+	a.updateStatusSnapshot(summaries, latencies, trafficPtr, false)
+	return nil
+}
+
+func (a *Agent) applyTrafficResetIfNeeded(
+	ctx context.Context,
+	serverResetSeq uint64,
+	now time.Time,
+	trafficPtr **proto.NodeTrafficStats,
+	trafficExceeded *bool,
+	appliedResetSeq *uint64,
+) bool {
+	if a.cfg.TrafficTracker == nil || serverResetSeq == 0 {
+		return false
+	}
+	if !a.cfg.TrafficTracker.ApplyReset(ctx, serverResetSeq, now) {
+		return false
+	}
+	fresh := a.cfg.TrafficTracker.Sample(ctx, now)
+	*trafficPtr = &fresh
+	*trafficExceeded = fresh.Exceeded
+	*appliedResetSeq = a.cfg.TrafficTracker.ResetSeq()
+	wasExceeded := a.trafficExceeded
+	a.trafficExceeded = fresh.Exceeded
+	a.cfg.Logger.Info("applied traffic counter reset from control plane", "reset_seq", *appliedResetSeq)
+	if wasExceeded && !a.trafficExceeded {
+		_ = a.syncStaticEgressCIDRs(ctx)
+	}
+	return true
+}
+
+func (a *Agent) refreshTemplateNodeFields() {
+	if a.cfg.TemplateLoader == nil {
+		return
+	}
+	enabled, note, custom, _ := a.cfg.TemplateLoader.Snapshot()
+	a.cfg.Node.CustomTemplatesEnabled = enabled
+	a.cfg.Node.CustomTemplatesNote = note
+	a.cfg.Node.CustomGames = custom
+	a.statusMu.Lock()
+	a.status.CustomTemplatesEnabled = enabled
+	a.statusMu.Unlock()
+}
+
+func (a *Agent) syncStaticEgressCIDRs(ctx context.Context) error {
+	if a.cfg.TemplateLoader == nil {
+		return nil
+	}
+	_, _, _, prefixes := a.cfg.TemplateLoader.Snapshot()
+	return a.nftMgr.SyncStaticEgressCIDRs(ctx, prefixes)
+}
+
+func (a *Agent) updateStatusSnapshot(summaries []TunnelSummary, latencies map[string]int, trafficStats *proto.NodeTrafficStats, exceeded bool) {
 	a.statusMu.Lock()
 	a.status.Registered = a.lastReg
+	a.status.TrafficExceeded = exceeded
 	a.status.ActiveTunnels = len(summaries)
 	a.status.Tunnels = summaries
 	a.status.LatenciesMS = maps.Clone(latencies)
+	if trafficStats != nil {
+		cp := *trafficStats
+		a.status.Traffic = &cp
+	} else {
+		a.status.Traffic = nil
+	}
 	a.status.LastSyncAt = time.Now().UTC()
 	a.status.LastError = ""
 	a.statusMu.Unlock()
-	return nil
 }
 
 func (a *Agent) handleExplicitRelease() {
@@ -319,6 +499,7 @@ func (a *Agent) cleanupDataPlane() {
 	cleanCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = a.nftMgr.SyncPortMappings(cleanCtx, nil)
+	_ = a.nftMgr.SyncStaticEgressCIDRs(cleanCtx, nil)
 	_ = a.wgMgr.SyncPeers(cleanCtx, nil)
 	_ = a.qosMgr.SyncPeerLimits(cleanCtx, nil, 0)
 }
@@ -330,6 +511,13 @@ func (a *Agent) setStatusError(msg string) {
 	a.statusMu.Unlock()
 }
 
+func (a *Agent) isDomainAllowed(fqdn string) bool {
+	if a.cfg.TemplateLoader != nil {
+		return a.cfg.TemplateLoader.MatchDomain(fqdn)
+	}
+	return a.isDomainAllowedByAnyGame(fqdn)
+}
+
 func (a *Agent) isDomainAllowedByAnyGame(fqdn string) bool {
 	for _, spec := range a.games {
 		if spec.MatchesDomain(fqdn) {
@@ -339,18 +527,53 @@ func (a *Agent) isDomainAllowedByAnyGame(fqdn string) bool {
 	return false
 }
 
-func detectStaleTunnels(tunnels []proto.TunnelLease, stats map[string]wg.PeerStats, now time.Time, staleTTL time.Duration) []string {
+func (a *Agent) detectStaleTunnels(tunnels []proto.TunnelLease, stats map[string]wg.PeerStats, now time.Time) []string {
+	activeIDs := make(map[string]struct{}, len(tunnels))
+	for _, tun := range tunnels {
+		activeIDs[tun.ID] = struct{}{}
+	}
+	for id := range a.peerActivity {
+		if _, ok := activeIDs[id]; !ok {
+			delete(a.peerActivity, id)
+		}
+	}
+
 	var stale []string
 	for _, tun := range tunnels {
-		if now.Sub(tun.CreatedAt) < staleTTL {
-			continue
-		}
 		st, ok := stats[tun.ClientPublicKey]
-		if !ok {
-			continue
+		// 1. Always-on offline/exited host-client detection via WireGuard handshake TTL.
+		if a.cfg.ClientOfflineTTL > 0 && now.Sub(tun.CreatedAt) >= a.cfg.ClientOfflineTTL && ok {
+			if st.LatestHandshake.IsZero() || now.Sub(st.LatestHandshake) > a.cfg.ClientOfflineTTL {
+				stale = append(stale, tun.ID)
+				continue
+			}
 		}
-		if st.LatestHandshake.IsZero() || now.Sub(st.LatestHandshake) > staleTTL {
-			stale = append(stale, tun.ID)
+
+		// 2. Optional no-business-traffic idle timeout (disabled when IdleTimeout == 0 / "never").
+		if ok && a.cfg.IdleTimeout > 0 {
+			totalBytes := st.RxBytes + st.TxBytes
+			act, seen := a.peerActivity[tun.ID]
+			if !seen {
+				a.peerActivity[tun.ID] = peerActivity{
+					lastBytes:    totalBytes,
+					lastActiveAt: now,
+				}
+				continue
+			}
+			var delta uint64
+			if totalBytes >= act.lastBytes {
+				delta = totalBytes - act.lastBytes
+			} else {
+				delta = totalBytes
+			}
+			act.lastBytes = totalBytes
+			if delta >= idleMinDataDeltaBytes {
+				act.lastActiveAt = now
+			}
+			a.peerActivity[tun.ID] = act
+			if now.Sub(act.lastActiveAt) > a.cfg.IdleTimeout {
+				stale = append(stale, tun.ID)
+			}
 		}
 	}
 	return stale
@@ -387,7 +610,13 @@ func (a *Agent) registerNode(ctx context.Context) error {
 	a.status.Registered = true
 	a.status.LastError = ""
 	a.statusMu.Unlock()
-	a.cfg.Logger.Info("registered node with control plane", "node_id", a.cfg.Node.NodeID, "private", a.cfg.Node.IsPrivate)
+	a.cfg.Logger.Info("registered node with control plane",
+		"node_id", a.cfg.Node.NodeID,
+		"region", a.cfg.Node.Region,
+		"private", a.cfg.Node.IsPrivate,
+		"idle_timeout_sec", a.cfg.Node.IdleTimeoutSec,
+		"custom_templates", a.cfg.Node.CustomTemplatesEnabled,
+	)
 	return nil
 }
 
@@ -448,14 +677,27 @@ func (a *Agent) measureTunnelLatencies(ctx context.Context, tunnels []proto.Tunn
 	return next
 }
 
-func (a *Agent) sendHeartbeat(ctx context.Context, activePeers int, staleIDs []string, latencies map[string]int) error {
+func (a *Agent) sendHeartbeat(
+	ctx context.Context,
+	activePeers int,
+	staleIDs []string,
+	latencies map[string]int,
+	trafficStats *proto.NodeTrafficStats,
+	trafficExceeded bool,
+	appliedResetSeq uint64,
+) (proto.NodeRecord, error) {
+	var resp proto.NodeRecord
 	path := fmt.Sprintf("/api/v1/nodes/%s/heartbeat", a.cfg.Node.NodeID)
-	return a.doJSON(ctx, http.MethodPost, path, proto.NodeHeartbeatRequest{
-		InstanceID:      a.cfg.Node.InstanceID,
-		ActivePeers:     activePeers,
-		StaleTunnelIDs:  staleIDs,
-		TunnelLatencies: latencies,
-	}, nil, nil)
+	err := a.doJSON(ctx, http.MethodPost, path, proto.NodeHeartbeatRequest{
+		InstanceID:             a.cfg.Node.InstanceID,
+		ActivePeers:            activePeers,
+		StaleTunnelIDs:         staleIDs,
+		TunnelLatencies:        latencies,
+		Traffic:                trafficStats,
+		TrafficExceeded:        trafficExceeded,
+		AppliedTrafficResetSeq: appliedResetSeq,
+	}, &resp, nil)
+	return resp, err
 }
 
 func (a *Agent) fetchSnapshot(ctx context.Context) (proto.NodeSnapshotResponse, error) {

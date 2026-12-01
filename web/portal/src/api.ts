@@ -10,6 +10,35 @@ export interface AuthResponse {
   user: AuthUser
 }
 
+export interface NodeTrafficStats {
+  source?: string
+  interface?: string
+  month?: string
+  day?: string
+  rx_rate_bps?: number
+  tx_rate_bps?: number
+  day_rx_bytes?: number
+  day_tx_bytes?: number
+  month_rx_bytes?: number
+  month_tx_bytes?: number
+  limit_bytes?: number
+  exceeded?: boolean
+  updated_at?: string
+}
+
+export interface GameProfile {
+  id: string
+  name: string
+  description: string
+  process_names: string[]
+  default_shard_count: number
+  max_shard_count: number
+  protocol: string
+  allowed_domain_suffixes: string[]
+  allowed_cidrs?: string[]
+  built_in?: boolean
+}
+
 export interface RelayNode {
   node_id: string
   name: string
@@ -25,18 +54,26 @@ export interface RelayNode {
   probe_url?: string
   active_tunnels: number
   online: boolean
+  status?: string
+  idle_timeout_sec?: number
+  client_offline_ttl_sec?: number
+  traffic_mode?: string
+  monthly_traffic_limit_bytes?: number
+  traffic_stats?: NodeTrafficStats
+  traffic_exceeded?: boolean
+  traffic_reset_pending?: boolean
+  custom_templates_enabled?: boolean
+  custom_templates_note?: string
+  custom_games?: GameProfile[]
   last_seen_at: string
 }
 
-export interface GameProfile {
-  id: string
-  name: string
-  description: string
-  process_names: string[]
-  default_shard_count: number
-  max_shard_count: number
-  protocol: string
-  allowed_domain_suffixes: string[]
+export interface ResetNodeTrafficResponse {
+  action: 'reset_scheduled' | 'cleaned_offline_node' | string
+  node_id: string
+  cleaned_tunnels?: number
+  traffic_reset_seq?: number
+  message: string
 }
 
 export interface TunnelLease {
@@ -136,6 +173,13 @@ export async function releaseNode(nodeId: string): Promise<{ deleted_node: strin
   return requestJSON<{ deleted_node: string; kicked_tunnels: number }>(
     `/api/v1/nodes/${encodeURIComponent(nodeId)}`,
     { method: 'DELETE' },
+  )
+}
+
+export async function resetNodeTraffic(nodeId: string): Promise<ResetNodeTrafficResponse> {
+  return requestJSON<ResetNodeTrafficResponse>(
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/reset-traffic`,
+    { method: 'POST' },
   )
 }
 

@@ -22,6 +22,7 @@ import (
 	"dst-wg-relay/internal/relay/nft"
 	"dst-wg-relay/internal/relay/probe"
 	"dst-wg-relay/internal/relay/qos"
+	"dst-wg-relay/internal/relay/traffic"
 	"dst-wg-relay/internal/relay/wg"
 )
 
@@ -69,7 +70,7 @@ func runAgent(args []string) {
 	stateDir := fs.String("state-dir", envOr("DWR_STATE_DIR", identity.DefaultStateDir()), "Directory for node secret and runtime status")
 	nodeID := fs.String("node-id", envOr("DWR_NODE_ID", "relay-01"), "Unique relay node ID")
 	nodeName := fs.String("name", envOr("DWR_NODE_NAME", "公益测试节点 01"), "Display name")
-	region := fs.String("region", envOr("DWR_REGION", "HK-BGP"), "Region / ISP tag")
+	region := fs.String("region", envOr("DWR_REGION", "auto"), "Region / ISP tag (use 'auto' to auto-detect from public IP)")
 	publicIP := fs.String("public-ip", envOr("DWR_PUBLIC_IP", "203.0.113.10"), "Node public IPv4 address")
 	publicIface := fs.String("public-iface", envOr("DWR_PUBLIC_IFACE", "eth0"), "Public network interface name")
 	wgIface := fs.String("wg-iface", envOr("DWR_WG_IFACE", "wg0"), "WireGuard interface name")
@@ -87,6 +88,15 @@ func runAgent(args []string) {
 	probeListen := fs.String("probe-listen", envOr("DWR_PROBE_LISTEN", ":18080"), "HTTP /ping listen addr for browser TCP RTT probes (empty disables)")
 	probeURL := fs.String("probe-url", envOr("DWR_PROBE_URL", ""), "Public HTTP/HTTPS /ping URL advertised to web portal")
 	syncInterval := fs.Duration("sync-interval", 5*time.Second, "Reconciliation polling interval")
+	idleTimeoutFlag := fs.String("idle-timeout", envOr("DWR_IDLE_TIMEOUT", "never"), "Auto-disconnect idle rooms with no data traffic (e.g. 10m, 1h, or never/0)")
+	clientOfflineTTL := fs.Duration("client-offline-ttl", 3*time.Minute, "Always-on exited/offline host-client cleanup TTL via WireGuard handshake")
+	trafficMode := fs.String("traffic-mode", envOr("DWR_TRAFFIC_MODE", "auto"), "Traffic monitor source: auto, proc, vnstat, or off")
+	trafficIface := fs.String("traffic-iface", envOr("DWR_TRAFFIC_IFACE", ""), "Network interface to monitor traffic on (defaults to --public-iface)")
+	monthlyLimitGB := fs.Float64("monthly-limit-gb", 0, "Monthly total traffic cap in GiB (0 disables quota cut-off)")
+	customTmplFile := fs.String("custom-templates-file", envOr("DWR_CUSTOM_TEMPLATES_FILE", ""), "Optional local JSON file adding extra game/service templates for this node")
+	customTmplURL := fs.String("custom-templates-url", envOr("DWR_CUSTOM_TEMPLATES_URL", ""), "Optional HTTP/HTTPS JSON URL periodically loading extra templates for this node")
+	customTmplRefresh := fs.Duration("custom-templates-refresh", 10*time.Minute, "Refresh interval for --custom-templates-url")
+	customTmplNote := fs.String("custom-templates-note", envOr("DWR_CUSTOM_TEMPLATES_NOTE", ""), "Note explaining extra allowed games/services/IPs on this node")
 	dryRun := fs.Bool("dry-run", false, "Simulate wg/nftables/tc without Linux root privileges")
 	_ = fs.Parse(args)
 
@@ -99,6 +109,55 @@ func runAgent(args []string) {
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	idleTimeout, err := parseIdleTimeout(*idleTimeoutFlag)
+	if err != nil {
+		logger.Error("invalid --idle-timeout value", "value", *idleTimeoutFlag, "err", err)
+		os.Exit(2)
+	}
+	limitBytes, err := monthlyLimitBytesFromGB(*monthlyLimitGB)
+	if err != nil {
+		logger.Error("invalid --monthly-limit-gb value", "value", *monthlyLimitGB, "err", err)
+		os.Exit(2)
+	}
+	resolvedRegion := agent.ResolveRegion(context.Background(), *region, *publicIP, *dryRun, nil)
+
+	monIface := strings.TrimSpace(*trafficIface)
+	if monIface == "" {
+		monIface = *publicIface
+	}
+	normalizedTrafficMode, err := traffic.NormalizeMode(*trafficMode)
+	if err != nil {
+		logger.Error("invalid --traffic-mode value", "value", *trafficMode, "err", err)
+		os.Exit(2)
+	}
+	var trafficTracker *traffic.Tracker
+	if *dryRun {
+		trafficTracker, err = traffic.New(traffic.Config{
+			Mode:              normalizedTrafficMode,
+			Interface:         monIface,
+			StateDir:          *stateDir,
+			IdentityKey:       relayIdentityKey(instName, *nodeID),
+			MonthlyLimitBytes: limitBytes,
+			ProcReader:        func() ([]byte, error) { return nil, os.ErrNotExist },
+			Logger:            logger,
+		})
+	} else {
+		trafficTracker, err = traffic.New(traffic.Config{
+			Mode:              normalizedTrafficMode,
+			Interface:         monIface,
+			StateDir:          *stateDir,
+			IdentityKey:       relayIdentityKey(instName, *nodeID),
+			MonthlyLimitBytes: limitBytes,
+			Logger:            logger,
+		})
+	}
+	if err != nil {
+		logger.Error("init traffic tracker failed", "err", err)
+		os.Exit(1)
+	}
+	tmplLoader := agent.NewTemplateLoader(*customTmplFile, *customTmplURL, *customTmplNote, *customTmplRefresh, logger)
+	tmplLoader.Reload(context.Background(), time.Now(), true)
 
 	relayID, err := identity.LoadOrCreateRelay(*stateDir, relayIdentityKey(instName, *nodeID))
 	if err != nil {
@@ -174,29 +233,35 @@ func runAgent(args []string) {
 		EnrollToken: token,
 		NodeToken:   relayID.NodeToken,
 		Node: proto.NodeRegisterRequest{
-			NodeID:         *nodeID,
-			InstanceID:     instanceID,
-			Name:           *nodeName,
-			Region:         *region,
-			PublicIP:       *publicIP,
-			WGPort:         uint16(*wgPort),
-			WGPublicKey:    pubKey,
-			TunnelCIDR:     *tunnelCIDR,
-			PortRangeStart: uint16(*portStart),
-			PortRangeEnd:   uint16(*portEnd),
-			MaxTunnels:     *maxTunnels,
-			RateLimitMbps:  *rateMbps,
-			IsPrivate:      *isPrivate,
-			NodeToken:      relayID.NodeToken,
-			ProbeURL:       resolvedProbeURL,
+			NodeID:                   *nodeID,
+			InstanceID:               instanceID,
+			Name:                     *nodeName,
+			Region:                   resolvedRegion,
+			PublicIP:                 *publicIP,
+			WGPort:                   uint16(*wgPort),
+			WGPublicKey:              pubKey,
+			TunnelCIDR:               *tunnelCIDR,
+			PortRangeStart:           uint16(*portStart),
+			PortRangeEnd:             uint16(*portEnd),
+			MaxTunnels:               *maxTunnels,
+			RateLimitMbps:            *rateMbps,
+			IsPrivate:                *isPrivate,
+			NodeToken:                relayID.NodeToken,
+			TrafficMode:              normalizedTrafficMode,
+			MonthlyTrafficLimitBytes: limitBytes,
+			ProbeURL:                 resolvedProbeURL,
 		},
-		SyncInterval:    *syncInterval,
-		PeerRateMbps:    *rateMbps,
-		EnableDNSProxy:  *enableDNS,
-		DNSListenAddr:   *dnsListen,
-		UpstreamDNS:     *upstreamDNS,
-		ProbeListenAddr: *probeListen,
-		Prober:          hostProber,
+		SyncInterval:     *syncInterval,
+		ClientOfflineTTL: *clientOfflineTTL,
+		IdleTimeout:      idleTimeout,
+		PeerRateMbps:     *rateMbps,
+		EnableDNSProxy:   *enableDNS,
+		DNSListenAddr:    *dnsListen,
+		UpstreamDNS:      *upstreamDNS,
+		ProbeListenAddr:  *probeListen,
+		Prober:           hostProber,
+		TrafficTracker:   trafficTracker,
+		TemplateLoader:   tmplLoader,
 		OnReleased: func() {
 			if err := svcctl.DisableAutostart(serviceName); err != nil {
 				logger.Warn("failed to disable boot autostart automatically (may require root or not installed)", "service", serviceName, "err", err)
@@ -450,4 +515,31 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func parseIdleTimeout(raw string) (time.Duration, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", "0", "0s", "0m", "never", "forever", "none", "off":
+		return 0, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, err
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("idle timeout must be >= 0 or 'never'")
+	}
+	return d, nil
+}
+
+func monthlyLimitBytesFromGB(gb float64) (uint64, error) {
+	if gb < 0 {
+		return 0, fmt.Errorf("monthly limit must be >= 0")
+	}
+	if gb == 0 {
+		return 0, nil
+	}
+	const bytesPerGiB = 1024 * 1024 * 1024
+	return uint64(gb * bytesPerGiB), nil
 }

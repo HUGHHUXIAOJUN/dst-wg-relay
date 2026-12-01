@@ -7,6 +7,7 @@ import (
 
 	"dst-wg-relay/internal/control/auth"
 	"dst-wg-relay/internal/control/store"
+	"dst-wg-relay/internal/pkg/gamespec"
 	"dst-wg-relay/internal/pkg/proto"
 	"dst-wg-relay/internal/pkg/wgkey"
 )
@@ -364,5 +365,170 @@ func TestAllocateTunnelExcludePorts(t *testing.T) {
 	}
 	if resp2.Tunnel.Ports[0] != 20003 || resp2.Tunnel.Ports[1] != 20004 {
 		t.Fatalf("expected [20003 20004], got %v", resp2.Tunnel.Ports)
+	}
+}
+
+func TestPerNodeCustomTemplatesIsolation(t *testing.T) {
+	st, _ := store.NewJSONStore("")
+	svc := New(st, DefaultConfig())
+	now := time.Date(2026, 12, 2, 1, 0, 0, 0, time.UTC)
+
+	kpA, _ := wgkey.GenerateKeyPair()
+	kpB, _ := wgkey.GenerateKeyPair()
+	_, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID:                 "node-a",
+		Name:                   "Node A",
+		Region:                 "GZ",
+		PublicIP:               "203.0.113.10",
+		WGPort:                 51820,
+		WGPublicKey:            kpA.PublicKey,
+		TunnelCIDR:             "10.66.0.0/24",
+		PortRangeStart:         20000,
+		PortRangeEnd:           20020,
+		MaxTunnels:             5,
+		CustomTemplatesEnabled: true,
+		CustomTemplatesNote:    "节点A单独放行 Terraria",
+		CustomGames: []gamespec.Spec{
+			{ID: "dst", Name: "evil override"},
+			{ID: "terraria", Name: "Terraria", ProcessNames: []string{"TerrariaServer.exe"}, DefaultShardCount: 1, MaxShardCount: 2, AllowedDomainSuffixes: []string{".terraria.org"}, AllowedCIDRs: []string{"1.2.3.4"}},
+		},
+	}, adminCreds("inst_a"), now)
+	if err != nil {
+		t.Fatalf("RegisterNode A: %v", err)
+	}
+	_, err = svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID:         "node-b",
+		Name:           "Node B",
+		Region:         "SH",
+		PublicIP:       "203.0.113.11",
+		WGPort:         51820,
+		WGPublicKey:    kpB.PublicKey,
+		TunnelCIDR:     "10.67.0.0/24",
+		PortRangeStart: 20100,
+		PortRangeEnd:   20120,
+		MaxTunnels:     5,
+	}, adminCreds("inst_b"), now)
+	if err != nil {
+		t.Fatalf("RegisterNode B: %v", err)
+	}
+
+	if len(svc.Games()) != 2 {
+		t.Fatalf("default Games() must stay isolated from node custom games, got %d", len(svc.Games()))
+	}
+	mergedA, customA, noteA, enabledA, err := svc.GamesForNode("node-a", now)
+	if err != nil || !enabledA || len(customA) != 1 || len(mergedA) != 3 || noteA != "节点A单独放行 Terraria" {
+		t.Fatalf("unexpected GamesForNode(node-a): merged=%d custom=%d enabled=%v note=%q err=%v", len(mergedA), len(customA), enabledA, noteA, err)
+	}
+	mergedB, customB, _, enabledB, err := svc.GamesForNode("node-b", now)
+	if err != nil || enabledB || len(customB) != 0 || len(mergedB) != 2 {
+		t.Fatalf("node-b must not inherit node-a custom templates: merged=%d custom=%d enabled=%v err=%v", len(mergedB), len(customB), enabledB, err)
+	}
+
+	cKP, _ := wgkey.GenerateKeyPair()
+	allocA, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "node-a", GameID: "terraria", ClientPublicKey: cKP.PublicKey,
+	}, auth.Actor{}, "1.1.1.1", now)
+	if err != nil || allocA.GameSpec.ID != "terraria" || len(allocA.GameSpec.ProcessNames) != 1 {
+		t.Fatalf("expected custom template allocation on node-a, got err=%v spec=%+v", err, allocA.GameSpec)
+	}
+
+	if _, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "node-b", GameID: "terraria", ClientPublicKey: cKP.PublicKey,
+	}, auth.Actor{}, "1.1.1.1", now); !errors.Is(err, ErrUnsupportedGame) {
+		t.Fatalf("expected ErrUnsupportedGame allocating node-a template on node-b, got %v", err)
+	}
+}
+
+func TestTrafficQuotaBreachResetAndOfflineCleanup(t *testing.T) {
+	st, _ := store.NewJSONStore("")
+	svc := New(st, Config{
+		LeaseTTL:          5 * time.Minute,
+		NodeOfflineAfter:  time.Minute,
+		NodeEvictAfter:    10 * time.Minute,
+		MaxTunnelsPerUser: 5,
+		MaxTunnelsPerIP:   5,
+	})
+	now := time.Date(2026, 12, 2, 2, 0, 0, 0, time.UTC)
+
+	nodeKP, _ := wgkey.GenerateKeyPair()
+	_, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID:                   "n1",
+		InstanceID:               "inst_1",
+		Name:                     "Node 1",
+		Region:                   "CN",
+		PublicIP:                 "1.95.127.5",
+		WGPort:                   51820,
+		WGPublicKey:              nodeKP.PublicKey,
+		TunnelCIDR:               "10.66.0.0/24",
+		PortRangeStart:           20000,
+		PortRangeEnd:             20010,
+		MaxTunnels:               5,
+		MonthlyTrafficLimitBytes: 1000,
+		TrafficMode:              "proc",
+	}, adminCreds("inst_1"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cKP, _ := wgkey.GenerateKeyPair()
+	if _, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "n1", GameID: "dst", ClientPublicKey: cKP.PublicKey,
+	}, auth.Actor{}, "1.1.1.1", now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Traffic breach heartbeat clears all tunnels and marks status=traffic_exceeded.
+	hbRec, err := svc.HeartbeatNode("n1", proto.NodeHeartbeatRequest{
+		InstanceID:      "inst_1",
+		TrafficExceeded: true,
+		Traffic:         &proto.NodeTrafficStats{MonthRxBytes: 600, MonthTxBytes: 500, LimitBytes: 1000, Exceeded: true},
+	}, adminCreds("inst_1"), now.Add(5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hbRec.TrafficExceeded || hbRec.Status != proto.NodeStatusTrafficExceeded || hbRec.ActiveTunnels != 0 {
+		t.Fatalf("expected exceeded node with 0 tunnels, got %+v", hbRec)
+	}
+
+	cKP2, _ := wgkey.GenerateKeyPair()
+	if _, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u2", NodeID: "n1", GameID: "dst", ClientPublicKey: cKP2.PublicKey,
+	}, auth.Actor{}, "2.2.2.2", now.Add(6*time.Second)); !errors.Is(err, ErrNodeTrafficExceeded) {
+		t.Fatalf("expected ErrNodeTrafficExceeded, got %v", err)
+	}
+
+	// Admin triggers ResetNodeTraffic while node is reachable -> reset_scheduled.
+	resetResp, err := svc.ResetNodeTraffic("n1", adminCreds(""), now.Add(10*time.Second))
+	if err != nil || resetResp.Action != "reset_scheduled" || resetResp.TrafficResetSeq != 1 {
+		t.Fatalf("unexpected resetResp: %+v err=%v", resetResp, err)
+	}
+
+	// Agent applies reset_seq=1 and reports TrafficExceeded=false -> node returns to online!
+	hbOK, err := svc.HeartbeatNode("n1", proto.NodeHeartbeatRequest{
+		InstanceID:             "inst_1",
+		TrafficExceeded:        false,
+		AppliedTrafficResetSeq: 1,
+		Traffic:                &proto.NodeTrafficStats{MonthRxBytes: 0, MonthTxBytes: 0, LimitBytes: 1000, Exceeded: false},
+	}, adminCreds("inst_1"), now.Add(15*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hbOK.TrafficExceeded || hbOK.TrafficResetPending || hbOK.Status != proto.NodeStatusOnline {
+		t.Fatalf("expected node restored online after ACK, got %+v", hbOK)
+	}
+	if _, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u2", NodeID: "n1", GameID: "dst", ClientPublicKey: cKP2.PublicKey,
+	}, auth.Actor{}, "2.2.2.2", now.Add(16*time.Second)); err != nil {
+		t.Fatalf("expected allocation restored after traffic reset: %v", err)
+	}
+
+	// If node stops heartbeating (unreachable past NodeOfflineAfter), ResetNodeTraffic cleans it up immediately!
+	offlineTime := now.Add(3 * time.Minute)
+	cleanResp, err := svc.ResetNodeTraffic("n1", adminCreds(""), offlineTime)
+	if err != nil || cleanResp.Action != "cleaned_offline_node" || cleanResp.CleanedTunnels != 1 {
+		t.Fatalf("expected cleaned_offline_node with 1 cleaned tunnel, got %+v err=%v", cleanResp, err)
+	}
+	if nodes := svc.ListNodes(auth.Actor{IsAdmin: true, Authenticated: true}, "usable", offlineTime); len(nodes) != 0 {
+		t.Fatalf("expected cleaned node removed, got %+v", nodes)
 	}
 }

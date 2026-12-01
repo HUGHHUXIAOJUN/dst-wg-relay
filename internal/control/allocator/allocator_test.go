@@ -306,3 +306,63 @@ func TestPrivateNodesExplicitRelease410AndEviction(t *testing.T) {
 		t.Fatalf("expected auto-evicted node to recover cleanly on restart: %v", err)
 	}
 }
+
+func TestAllocateTunnelExcludePorts(t *testing.T) {
+	st, err := store.NewJSONStore("")
+	if err != nil {
+		t.Fatalf("NewJSONStore: %v", err)
+	}
+	svc := New(st, DefaultConfig())
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	admin := auth.Actor{Authenticated: true, IsAdmin: true, Username: "admin"}
+
+	nodeKP, _ := wgkey.GenerateKeyPair()
+	if _, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID:         "n1",
+		Name:           "Node 1",
+		Region:         "CN",
+		PublicIP:       "1.95.127.5",
+		WGPort:         51820,
+		WGPublicKey:    nodeKP.PublicKey,
+		TunnelCIDR:     "10.66.0.0/24",
+		PortRangeStart: 20000,
+		PortRangeEnd:   20010,
+		MaxTunnels:     5,
+	}, NodeCreds{Actor: admin}, now); err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	cKP, _ := wgkey.GenerateKeyPair()
+	resp, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID:          "u1",
+		NodeID:          "n1",
+		GameID:          "dst",
+		SessionKey:      "dst:Cluster_1",
+		ShardCount:      2,
+		ClientPublicKey: cKP.PublicKey,
+		ExcludePorts:    []uint16{20000},
+	}, auth.Actor{}, "1.1.1.1", now)
+	if err != nil {
+		t.Fatalf("AllocateTunnel with ExcludePorts: %v", err)
+	}
+	if len(resp.Tunnel.Ports) != 2 || resp.Tunnel.Ports[0] != 20001 || resp.Tunnel.Ports[1] != 20002 {
+		t.Fatalf("expected [20001 20002], got %v", resp.Tunnel.Ports)
+	}
+
+	// Reconnecting with a newly excluded port skips the old conflicted lease
+	resp2, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID:          "u1",
+		NodeID:          "n1",
+		GameID:          "dst",
+		SessionKey:      "dst:Cluster_1",
+		ShardCount:      2,
+		ClientPublicKey: cKP.PublicKey,
+		ExcludePorts:    []uint16{20000, 20002},
+	}, auth.Actor{}, "1.1.1.1", now.Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("AllocateTunnel retry with ExcludePorts: %v", err)
+	}
+	if resp2.Tunnel.Ports[0] != 20003 || resp2.Tunnel.Ports[1] != 20004 {
+		t.Fatalf("expected [20003 20004], got %v", resp2.Tunnel.Ports)
+	}
+}

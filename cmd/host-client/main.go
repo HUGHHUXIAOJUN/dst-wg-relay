@@ -7,16 +7,19 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"dst-wg-relay/internal/client/game/dst"
 	"dst-wg-relay/internal/client/tunnel"
 	"dst-wg-relay/internal/pkg/gamespec"
 	"dst-wg-relay/internal/pkg/identity"
+	"dst-wg-relay/internal/pkg/proto"
 	"dst-wg-relay/internal/pkg/svcctl"
 )
 
@@ -117,9 +120,11 @@ func runClient(args []string) {
 		shardCount = spec.DefaultShardCount
 	}
 
-	if !*dryRun {
-		logger.Error("native WireGuard+WinDivert data-plane engine is scheduled for Milestone 2 (see docs/HANDOFF.md); re-run with --dry-run to verify lease allocation and DST port alignment")
-		os.Exit(2)
+	var engine tunnel.Engine
+	if *dryRun {
+		engine = &tunnel.DryRunEngine{Logger: logger}
+	} else {
+		engine = &tunnel.WireGuardEngine{Logger: logger}
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -134,11 +139,11 @@ func runClient(args []string) {
 		SessionKey: sessionKey,
 		ShardCount: shardCount,
 		KeyPair:    clientID.KeyPair,
-		Engine:     &tunnel.DryRunEngine{Logger: logger},
+		Engine:     engine,
 		Logger:     logger,
 	}
 
-	lease, err := sess.Acquire(ctx)
+	lease, err := acquireWithPortProbe(ctx, sess, !*dryRun, targetCluster, logger)
 	if err != nil {
 		logger.Error("failed to acquire relay tunnel", "err", err)
 		os.Exit(1)
@@ -300,6 +305,57 @@ func defaultUserID() string {
 		return "local-host"
 	}
 	return "host-" + host
+}
+
+func acquireWithPortProbe(ctx context.Context, sess *tunnel.Session, probeLocal bool, cluster *dst.Cluster, logger *slog.Logger) (proto.TunnelLease, error) {
+	const maxAttempts = 4
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		lease, err := sess.Acquire(ctx)
+		if err != nil {
+			return proto.TunnelLease{}, err
+		}
+		if !probeLocal {
+			return lease, nil
+		}
+		busy := checkUDPPortsBusy(lease.Ports, cluster)
+		if len(busy) == 0 {
+			return lease, nil
+		}
+		logger.Warn("allocated UDP port(s) already in use locally, requesting next block", "busy_ports", busy)
+		sess.ExcludePorts = append(sess.ExcludePorts, busy...)
+		relCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = sess.Release(relCtx)
+		cancel()
+	}
+	return sess.Acquire(ctx)
+}
+
+func checkUDPPortsBusy(ports []uint16, cluster *dst.Cluster) []uint16 {
+	var busy []uint16
+	for _, p := range ports {
+		if clusterHasAlignedPort(cluster, p) {
+			continue
+		}
+		ln, err := net.ListenPacket("udp4", fmt.Sprintf("0.0.0.0:%d", p))
+		if err != nil {
+			busy = append(busy, p)
+			continue
+		}
+		_ = ln.Close()
+	}
+	return busy
+}
+
+func clusterHasAlignedPort(cluster *dst.Cluster, port uint16) bool {
+	if cluster == nil {
+		return false
+	}
+	for _, s := range cluster.Shards {
+		if s.BackupExists && s.CurrentPort == port {
+			return true
+		}
+	}
+	return false
 }
 
 func envOr(key, fallback string) string {

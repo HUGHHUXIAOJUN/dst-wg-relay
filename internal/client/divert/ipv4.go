@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"net/netip"
+
+	"dst-wg-relay/internal/relay/dnsproxy"
 )
 
 const (
@@ -145,12 +147,94 @@ func applyChecksumUpdate(pkt []byte, ihl int, proto uint8, oldAddr, newAddr [4]b
 	}
 }
 
+// ExtractDNSQueryDomain extracts the queried domain from an IPv4 UDP DNS query packet.
+func ExtractDNSQueryDomain(pkt []byte) (string, bool) {
+	if len(pkt) < 20 || pkt[0]>>4 != 4 || pkt[9] != ProtoUDP {
+		return "", false
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl+8+12 {
+		return "", false
+	}
+	udpPayload := pkt[ihl+8:]
+	// QR bit (0x80 at byte 2) must be 0 for a DNS query.
+	if (udpPayload[2] & 0x80) != 0 {
+		return "", false
+	}
+	domain, _, err := dnsproxy.ParseQueryDomain(udpPayload)
+	if err != nil || domain == "" {
+		return "", false
+	}
+	return domain, true
+}
+
+// ClampTCPMSS lowers the TCP MSS option in an IPv4 TCP SYN packet to at most maxMSS
+// and updates the TCP checksum incrementally. Returns true if the packet was modified.
+func ClampTCPMSS(pkt []byte, maxMSS uint16) bool {
+	if maxMSS == 0 || len(pkt) < 20 || pkt[0]>>4 != 4 || pkt[9] != ProtoTCP {
+		return false
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl+20 {
+		return false
+	}
+	// Check TCP SYN flag (bit 1 of flags byte at offset 13).
+	if (pkt[ihl+13] & 0x02) == 0 {
+		return false
+	}
+	dataOff := int(pkt[ihl+12]>>4) * 4
+	if dataOff <= 20 || len(pkt) < ihl+dataOff {
+		return false
+	}
+	opts := pkt[ihl+20 : ihl+dataOff]
+	for idx := 0; idx < len(opts); {
+		kind := opts[idx]
+		if kind == 0 {
+			break
+		}
+		if kind == 1 {
+			idx++
+			continue
+		}
+		if idx+1 >= len(opts) {
+			break
+		}
+		optLen := int(opts[idx+1])
+		if optLen < 2 || idx+optLen > len(opts) {
+			break
+		}
+		if kind == 2 && optLen == 4 {
+			curMSS := binary.BigEndian.Uint16(opts[idx+2 : idx+4])
+			if curMSS <= maxMSS {
+				return false
+			}
+			binary.BigEndian.PutUint16(opts[idx+2:idx+4], maxMSS)
+			tcpHC := binary.BigEndian.Uint16(pkt[ihl+16 : ihl+18])
+			binary.BigEndian.PutUint16(pkt[ihl+16:ihl+18], adjustChecksum16(tcpHC, curMSS, maxMSS))
+			return true
+		}
+		idx += optLen
+	}
+	return false
+}
+
+func adjustChecksum16(hc uint16, oldWord, newWord uint16) uint16 {
+	sum := uint32(^hc)
+	sum += uint32(^oldWord)
+	sum += uint32(newWord)
+	return foldChecksum(sum)
+}
+
 func adjustChecksum32(hc uint16, oldBytes, newBytes [4]byte) uint16 {
 	sum := uint32(^hc)
 	sum += uint32(^binary.BigEndian.Uint16(oldBytes[0:2]))
 	sum += uint32(^binary.BigEndian.Uint16(oldBytes[2:4]))
 	sum += uint32(binary.BigEndian.Uint16(newBytes[0:2]))
 	sum += uint32(binary.BigEndian.Uint16(newBytes[2:4]))
+	return foldChecksum(sum)
+}
+
+func foldChecksum(sum uint32) uint16 {
 	for (sum >> 16) != 0 {
 		sum = (sum & 0xFFFF) + (sum >> 16)
 	}

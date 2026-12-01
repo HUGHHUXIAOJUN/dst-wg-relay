@@ -302,7 +302,7 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 				continue
 			}
 			if existing.ClientPublicKey == req.ClientPublicKey && existing.SessionKey == sessionKey {
-				if len(existing.Ports) == shards {
+				if len(existing.Ports) == shards && !portsOverlap(existing.Ports, req.ExcludePorts) {
 					existing.LastHeartbeatAt = nowUTC
 					existing.ExpiresAt = nowUTC.Add(s.cfg.LeaseTTL)
 					if clientIP != "" {
@@ -353,7 +353,7 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 		if err != nil {
 			return err
 		}
-		ports, err := allocateContiguousPorts(node.PortRangeStart, node.PortRangeEnd, shards, st.Tunnels, node.NodeID)
+		ports, err := allocateContiguousPorts(node.PortRangeStart, node.PortRangeEnd, shards, st.Tunnels, node.NodeID, req.ExcludePorts)
 		if err != nil {
 			return err
 		}
@@ -763,8 +763,13 @@ func allocateTunnelIP(cidr string, existing map[string]proto.TunnelLease, nodeID
 	return netip.Addr{}, netip.Addr{}, ErrNodeCapacityFull
 }
 
-func allocateContiguousPorts(start, end uint16, count int, existing map[string]proto.TunnelLease, nodeID string) ([]uint16, error) {
+func allocateContiguousPorts(start, end uint16, count int, existing map[string]proto.TunnelLease, nodeID string, exclude []uint16) ([]uint16, error) {
 	used := make(map[uint16]struct{})
+	for _, p := range exclude {
+		if p > 0 {
+			used[p] = struct{}{}
+		}
+	}
 	for _, tun := range existing {
 		if tun.NodeID == nodeID && tun.Status == proto.TunnelStatusActive {
 			for _, p := range tun.Ports {
@@ -794,6 +799,22 @@ func allocateContiguousPorts(start, end uint16, count int, existing map[string]p
 		}
 	}
 	return nil, ErrNodeCapacityFull
+}
+
+func portsOverlap(ports, exclude []uint16) bool {
+	if len(exclude) == 0 {
+		return false
+	}
+	ex := make(map[uint16]struct{}, len(exclude))
+	for _, p := range exclude {
+		ex[p] = struct{}{}
+	}
+	for _, p := range ports {
+		if _, hit := ex[p]; hit {
+			return true
+		}
+	}
+	return false
 }
 
 func newPrefixedID(prefix string) (string, error) {

@@ -71,16 +71,17 @@ type ClientStatus struct {
 
 // Session manages one client tunnel lease lifecycle against the Control Plane.
 type Session struct {
-	ControlURL string
-	AuthToken  string // Optional token (required when connecting to a private relay node)
-	UserID     string
-	NodeID     string
-	Game       gamespec.Spec
-	SessionKey string
-	ShardCount int
-	KeyPair    wgkey.KeyPair // Optional persistent X25519 keys for 3.2 idempotent reconnect
-	Engine     Engine
-	Logger     *slog.Logger
+	ControlURL   string
+	AuthToken    string // Optional token (required when connecting to a private relay node)
+	UserID       string
+	NodeID       string
+	Game         gamespec.Spec
+	SessionKey   string
+	ShardCount   int
+	ExcludePorts []uint16
+	KeyPair      wgkey.KeyPair // Optional persistent X25519 keys for 3.2 idempotent reconnect
+	Engine       Engine
+	Logger       *slog.Logger
 
 	httpClient   *http.Client
 	lease        proto.TunnelLease
@@ -127,6 +128,7 @@ func (s *Session) Acquire(ctx context.Context) (proto.TunnelLease, error) {
 		SessionKey:      s.SessionKey,
 		ShardCount:      s.ShardCount,
 		ClientPublicKey: s.KeyPair.PublicKey,
+		ExcludePorts:    s.ExcludePorts,
 	}
 	var resp proto.AllocateTunnelResponse
 	if err := s.doJSON(ctx, http.MethodPost, "/api/v1/tunnels/allocate", reqPayload, &resp, nil); err != nil {
@@ -161,6 +163,18 @@ func (s *Session) Acquire(ctx context.Context) (proto.TunnelLease, error) {
 	return s.lease, nil
 }
 
+// Release terminates the active tunnel lease on the Control Plane immediately.
+func (s *Session) Release(ctx context.Context) error {
+	if s.lease.ID == "" {
+		return nil
+	}
+	headers := map[string]string{}
+	if s.controlToken != "" {
+		headers["X-Tunnel-Token"] = s.controlToken
+	}
+	return s.doJSON(ctx, http.MethodDelete, "/api/v1/tunnels/"+s.lease.ID, nil, nil, headers)
+}
+
 // Run blocks while maintaining Control Plane heartbeats and running the tunnel Engine until ctx ends
 // or the remote node/tunnel is released (returning ErrLeaseEvicted).
 func (s *Session) Run(ctx context.Context) error {
@@ -174,11 +188,7 @@ func (s *Session) Run(ctx context.Context) error {
 		}
 		releaseCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		headers := map[string]string{}
-		if s.controlToken != "" {
-			headers["X-Tunnel-Token"] = s.controlToken
-		}
-		_ = s.doJSON(releaseCtx, http.MethodDelete, "/api/v1/tunnels/"+s.lease.ID, nil, nil, headers)
+		_ = s.Release(releaseCtx)
 		s.Logger.Info("released tunnel lease", "tunnel_id", s.lease.ID)
 	}()
 

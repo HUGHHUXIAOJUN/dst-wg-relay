@@ -185,12 +185,13 @@ type TunnelHeartbeatRequest struct {
 
 // AllocateTunnelRequest is sent by host-client or portal to reserve ports on a relay node.
 type AllocateTunnelRequest struct {
-	UserID          string `json:"user_id"`
-	NodeID          string `json:"node_id"`
-	GameID          string `json:"game_id"`
-	SessionKey      string `json:"session_key,omitempty"`
-	ShardCount      int    `json:"shard_count"`
-	ClientPublicKey string `json:"client_public_key"`
+	UserID          string   `json:"user_id"`
+	NodeID          string   `json:"node_id"`
+	GameID          string   `json:"game_id"`
+	SessionKey      string   `json:"session_key,omitempty"`
+	ShardCount      int      `json:"shard_count"`
+	ClientPublicKey string   `json:"client_public_key"`
+	ExcludePorts    []uint16 `json:"exclude_ports,omitempty"`
 }
 
 // AllocateTunnelResponse returns the allocated tunnel lease, release secret, and heartbeat period.

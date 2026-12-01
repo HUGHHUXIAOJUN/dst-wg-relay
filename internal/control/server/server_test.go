@@ -116,24 +116,40 @@ func TestControlPlaneEndToEndHTTP(t *testing.T) {
 	}
 
 	// Guest sees only hk-1 (1 node); Alice sees both hk-1 and alice-priv-1 (2 nodes)
-	guestNodesHTTP, _ := http.Get(ts.URL + "/api/v1/nodes")
+	guestNodesHTTP, err := http.Get(ts.URL + "/api/v1/nodes")
+	if err != nil {
+		t.Fatalf("list guest nodes: %v", err)
+	}
 	defer guestNodesHTTP.Body.Close()
+	if guestNodesHTTP.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 listing guest nodes, got %d", guestNodesHTTP.StatusCode)
+	}
 	var guestNodes struct {
 		Nodes []proto.NodePublicView `json:"nodes"`
 	}
-	_ = json.NewDecoder(guestNodesHTTP.Body).Decode(&guestNodes)
+	if err := json.NewDecoder(guestNodesHTTP.Body).Decode(&guestNodes); err != nil {
+		t.Fatalf("decode guestNodes: %v", err)
+	}
 	if len(guestNodes.Nodes) != 1 || guestNodes.Nodes[0].NodeID != "hk-1" {
 		t.Fatalf("guest should only see hk-1, got %+v", guestNodes.Nodes)
 	}
 
 	aliceNodesReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/nodes?scope=usable", nil)
 	aliceNodesReq.Header.Set("Authorization", "Bearer "+authResp.Token)
-	aliceNodesHTTP, _ := http.DefaultClient.Do(aliceNodesReq)
+	aliceNodesHTTP, err := http.DefaultClient.Do(aliceNodesReq)
+	if err != nil {
+		t.Fatalf("list alice nodes: %v", err)
+	}
 	defer aliceNodesHTTP.Body.Close()
+	if aliceNodesHTTP.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 listing alice nodes, got %d", aliceNodesHTTP.StatusCode)
+	}
 	var aliceNodes struct {
 		Nodes []proto.NodePublicView `json:"nodes"`
 	}
-	_ = json.NewDecoder(aliceNodesHTTP.Body).Decode(&aliceNodes)
+	if err := json.NewDecoder(aliceNodesHTTP.Body).Decode(&aliceNodes); err != nil {
+		t.Fatalf("decode aliceNodes: %v", err)
+	}
 	if len(aliceNodes.Nodes) != 2 {
 		t.Fatalf("alice should see public + her private node (2 total), got %+v", aliceNodes.Nodes)
 	}
@@ -192,7 +208,10 @@ func TestControlPlaneEndToEndHTTP(t *testing.T) {
 	staleSnapReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/nodes/alice-priv-1/snapshot", nil)
 	staleSnapReq.Header.Set("X-Node-Token", "ntk_ap1_secret")
 	staleSnapReq.Header.Set("X-Relay-Instance", "inst_ap1")
-	staleSnapHTTP, _ := http.DefaultClient.Do(staleSnapReq)
+	staleSnapHTTP, err := http.DefaultClient.Do(staleSnapReq)
+	if err != nil {
+		t.Fatalf("stale snapshot: %v", err)
+	}
 	_ = staleSnapHTTP.Body.Close()
 	if staleSnapHTTP.StatusCode != http.StatusGone {
 		t.Fatalf("expected 410 Gone for explicitly released node instance, got %d", staleSnapHTTP.StatusCode)

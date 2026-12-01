@@ -24,12 +24,14 @@ type PortMapping struct {
 	TargetPort uint16
 }
 
-// Config configures interface names used in generated nftables rules.
+// Config configures interface names, table isolation, and port range used in generated nftables rules.
 type Config struct {
-	TableName  string
+	TableName   string
 	PublicIface string
-	WGIface    string
-	WGPort     uint16
+	WGIface     string
+	WGPort      uint16
+	PortStart   uint16
+	PortEnd     uint16
 }
 
 // Manager applies relay NAT and egress whitelist policies.
@@ -41,10 +43,19 @@ type Manager interface {
 
 // RenderBaseRuleset renders the initial nftables table, maps, sets, and chains.
 func RenderBaseRuleset(cfg Config) string {
-	table := cfg.TableName
-	if table == "" {
-		table = defaultTableName
+	table := SanitizeTableName(cfg.TableName)
+	pubIface := sanitizeIdent(cfg.PublicIface)
+	wgIface := sanitizeIdent(cfg.WGIface)
+
+	dnatRule := fmt.Sprintf(`iifname "%s" udp dport != %d dnat ip to udp dport map @port_to_peer`, pubIface, cfg.WGPort)
+	if cfg.PortStart > 0 && cfg.PortEnd >= cfg.PortStart {
+		if cfg.WGPort != 0 && cfg.WGPort >= cfg.PortStart && cfg.WGPort <= cfg.PortEnd {
+			dnatRule = fmt.Sprintf(`iifname "%s" udp dport != %d udp dport %d-%d dnat ip to udp dport map @port_to_peer`, pubIface, cfg.WGPort, cfg.PortStart, cfg.PortEnd)
+		} else {
+			dnatRule = fmt.Sprintf(`iifname "%s" udp dport %d-%d dnat ip to udp dport map @port_to_peer`, pubIface, cfg.PortStart, cfg.PortEnd)
+		}
 	}
+
 	return fmt.Sprintf(`add table ip %[1]s
 flush table ip %[1]s
 
@@ -61,7 +72,7 @@ table ip %[1]s {
 
     chain prerouting {
         type nat hook prerouting priority dstnat; policy accept;
-        iifname "%[2]s" udp dport != %[4]d dnat ip to udp dport map @port_to_peer
+        %[4]s
     }
 
     chain postrouting {
@@ -76,17 +87,16 @@ table ip %[1]s {
         iifname "%[2]s" oifname "%[3]s" ct status dnat accept
         iifname "%[3]s" oifname "%[2]s" ip daddr @egress_whitelist accept
         iifname "%[3]s" oifname "%[2]s" drop
+        iifname "%[3]s" oifname != "%[2]s" drop
     }
 }
-`, table, sanitizeIdent(cfg.PublicIface), sanitizeIdent(cfg.WGIface), cfg.WGPort)
+`, table, pubIface, wgIface, dnatRule)
 }
 
 // RenderPortMapSyncScript builds an atomic `nft -f -` script replacing all port mappings
 // without disturbing @egress_whitelist entries.
 func RenderPortMapSyncScript(table string, mappings []PortMapping) string {
-	if table == "" {
-		table = defaultTableName
-	}
+	table = SanitizeTableName(table)
 	sorted := make([]PortMapping, len(mappings))
 	copy(sorted, mappings)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].PublicPort < sorted[j].PublicPort })
@@ -109,9 +119,7 @@ func RenderPortMapSyncScript(table string, mappings []PortMapping) string {
 
 // RenderAllowEgressScript adds IPv4 addresses into @egress_whitelist with explicit TTLs.
 func RenderAllowEgressScript(table string, ips []netip.Addr, ttl time.Duration) string {
-	if table == "" {
-		table = defaultTableName
-	}
+	table = SanitizeTableName(table)
 	secs := int(ttl.Seconds())
 	if secs < 60 {
 		secs = 60
@@ -131,6 +139,33 @@ func RenderAllowEgressScript(table string, ips []netip.Addr, ttl time.Duration) 
 	return fmt.Sprintf("add element ip %s egress_whitelist { %s }\n", table, strings.Join(elems, ", "))
 }
 
+// SanitizeTableName normalizes an nftables table identifier to [a-zA-Z_][a-zA-Z0-9_]*.
+func SanitizeTableName(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return defaultTableName
+	}
+	var b strings.Builder
+	b.Grow(len(v))
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if isAlpha || c == '_' || (i > 0 && isDigit) {
+			b.WriteByte(c)
+		} else if i == 0 && isDigit {
+			b.WriteString("t_")
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return defaultTableName
+	}
+	return b.String()
+}
+
 func sanitizeIdent(v string) string {
 	return strings.NewReplacer(`"`, "", `;`, "", `\`, "").Replace(v)
 }
@@ -143,9 +178,7 @@ type CLIManager struct {
 
 // NewCLIManager creates an nftables manager executing `nft -f -` on Linux.
 func NewCLIManager(cfg Config, logger *slog.Logger) *CLIManager {
-	if cfg.TableName == "" {
-		cfg.TableName = defaultTableName
-	}
+	cfg.TableName = SanitizeTableName(cfg.TableName)
 	return &CLIManager{cfg: cfg, logger: logger}
 }
 
@@ -186,9 +219,7 @@ type DryRunManager struct {
 
 // NewDryRunManager creates a non-privileged simulation firewall manager.
 func NewDryRunManager(cfg Config, logger *slog.Logger) *DryRunManager {
-	if cfg.TableName == "" {
-		cfg.TableName = defaultTableName
-	}
+	cfg.TableName = SanitizeTableName(cfg.TableName)
 	return &DryRunManager{cfg: cfg, logger: logger}
 }
 

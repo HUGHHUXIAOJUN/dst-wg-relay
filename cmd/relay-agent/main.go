@@ -41,11 +41,7 @@ func main() {
 			handleStopCmd(args[1:])
 			return
 		case "restart":
-			if err := svcctl.ControlService(svcctl.RelayServiceName, "restart"); err != nil {
-				fmt.Fprintf(os.Stderr, "restart failed: %v\n", err)
-				os.Exit(1)
-			}
-			fmt.Println("relay-agent service restarted")
+			handleRestartCmd(args[1:])
 			return
 		case "service":
 			handleServiceCmd(args[1:])
@@ -65,6 +61,8 @@ func main() {
 
 func runAgent(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	instance := fs.String("instance", envOr("DWR_INSTANCE", ""), "Optional instance name for multi-panel isolation on one host")
+	nftTable := fs.String("nft-table", envOr("DWR_NFT_TABLE", ""), "Override nftables table name (auto-derived per instance/wg-iface when empty)")
 	controlURL := fs.String("control", envOr("DWR_CONTROL_URL", "http://127.0.0.1:8080"), "Control plane base URL")
 	enrollToken := fs.String("enroll-token", envOr("DWR_ENROLL_TOKEN", envOr("DWR_ADMIN_TOKEN", "dev-admin-secret")), "Node enrollment token or admin token")
 	adminToken := fs.String("admin-token", "", "Alias for --enroll-token")
@@ -92,6 +90,9 @@ func runAgent(args []string) {
 	dryRun := fs.Bool("dry-run", false, "Simulate wg/nftables/tc without Linux root privileges")
 	_ = fs.Parse(args)
 
+	instName := sanitizeInstance(*instance)
+	appName, serviceName := resolveInstanceNames(instName)
+
 	token := strings.TrimSpace(*adminToken)
 	if token == "" {
 		token = strings.TrimSpace(*enrollToken)
@@ -99,7 +100,7 @@ func runAgent(args []string) {
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	relayID, err := identity.LoadOrCreateRelay(*stateDir, *nodeID)
+	relayID, err := identity.LoadOrCreateRelay(*stateDir, relayIdentityKey(instName, *nodeID))
 	if err != nil {
 		logger.Error("load relay identity failed", "err", err)
 		os.Exit(1)
@@ -137,10 +138,12 @@ func runAgent(args []string) {
 		hostProber probe.HostProber
 	)
 	nftCfg := nft.Config{
-		TableName:   "dst_relay",
+		TableName:   resolveNFTTable(*nftTable, instName, *wgIface),
 		PublicIface: *publicIface,
 		WGIface:     *wgIface,
 		WGPort:      uint16(*wgPort),
+		PortStart:   uint16(*portStart),
+		PortEnd:     uint16(*portEnd),
 	}
 	if *dryRun {
 		wgMgr = wg.NewDryRunManager(logger)
@@ -195,10 +198,10 @@ func runAgent(args []string) {
 		ProbeListenAddr: *probeListen,
 		Prober:          hostProber,
 		OnReleased: func() {
-			if err := svcctl.DisableAutostart(svcctl.RelayServiceName); err != nil {
-				logger.Warn("failed to disable boot autostart automatically (may require root or not installed)", "err", err)
+			if err := svcctl.DisableAutostart(serviceName); err != nil {
+				logger.Warn("failed to disable boot autostart automatically (may require root or not installed)", "service", serviceName, "err", err)
 			} else {
-				logger.Info("disabled boot autostart for relay-agent")
+				logger.Info("disabled boot autostart for relay-agent", "service", serviceName)
 			}
 		},
 		Logger: logger,
@@ -208,11 +211,15 @@ func runAgent(args []string) {
 	defer cancel()
 
 	localTok, _ := identity.RandomHex("loc_", 8)
-	if err := svcctl.StartLocalControlServer(ctx, *stateDir, relayAppName, localTok, func() any {
+	if err := svcctl.StartLocalControlServer(ctx, *stateDir, appName, localTok, func() any {
 		st := ag.StatusSnapshot()
 		return map[string]any{
 			"running":           true,
-			"autostart_enabled": svcctl.IsAutostartEnabled(svcctl.RelayServiceName),
+			"instance":          instName,
+			"service_name":      serviceName,
+			"wg_iface":          *wgIface,
+			"nft_table":         nftCfg.TableName,
+			"autostart_enabled": svcctl.IsAutostartEnabled(serviceName),
 			"status":            st,
 		}
 	}, cancel); err != nil {
@@ -229,10 +236,13 @@ func runAgent(args []string) {
 func handleStatusCmd(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	stateDir := fs.String("state-dir", envOr("DWR_STATE_DIR", identity.DefaultStateDir()), "State directory")
+	instance := fs.String("instance", envOr("DWR_INSTANCE", ""), "Optional instance name for multi-panel isolation")
 	_ = fs.Parse(args)
 
-	autostart := svcctl.IsAutostartEnabled(svcctl.RelayServiceName)
-	payload, running, err := svcctl.QueryLocalStatus(*stateDir, relayAppName)
+	instName := sanitizeInstance(*instance)
+	appName, serviceName := resolveInstanceNames(instName)
+	autostart := svcctl.IsAutostartEnabled(serviceName)
+	payload, running, err := svcctl.QueryLocalStatus(*stateDir, appName)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "status query error: %v\n", err)
 		os.Exit(1)
@@ -240,6 +250,8 @@ func handleStatusCmd(args []string) {
 	if !running {
 		out := map[string]any{
 			"running":           false,
+			"instance":          instName,
+			"service_name":      serviceName,
 			"autostart_enabled": autostart,
 		}
 		raw, _ := json.MarshalIndent(out, "", "  ")
@@ -247,6 +259,10 @@ func handleStatusCmd(args []string) {
 		return
 	}
 	payload["autostart_enabled"] = autostart
+	payload["service_name"] = serviceName
+	if instName != "" {
+		payload["instance"] = instName
+	}
 	raw, _ := json.MarshalIndent(payload, "", "  ")
 	fmt.Println(string(raw))
 }
@@ -254,17 +270,28 @@ func handleStatusCmd(args []string) {
 func handleStopCmd(args []string) {
 	fs := flag.NewFlagSet("stop", flag.ExitOnError)
 	stateDir := fs.String("state-dir", envOr("DWR_STATE_DIR", identity.DefaultStateDir()), "State directory")
+	instance := fs.String("instance", envOr("DWR_INSTANCE", ""), "Optional instance name for multi-panel isolation")
 	_ = fs.Parse(args)
 
-	if err := svcctl.StopLocalProcess(*stateDir, relayAppName); err != nil {
-		if sysErr := svcctl.ControlService(svcctl.RelayServiceName, "stop"); sysErr == nil {
-			fmt.Println("stopped relay-agent systemd service")
+	appName, serviceName := resolveInstanceNames(*instance)
+	if err := svcctl.StopLocalProcess(*stateDir, appName); err != nil {
+		if sysErr := svcctl.ControlService(serviceName, "stop"); sysErr == nil {
+			fmt.Println("stopped systemd service", serviceName)
 			return
 		}
 		fmt.Fprintf(os.Stderr, "stop failed: %v\n", err)
 		os.Exit(1)
 	}
 	fmt.Println("relay-agent stopping cleanly")
+}
+
+func handleRestartCmd(args []string) {
+	_, serviceName := resolveInstanceNames(parseInstanceFlag("restart", args))
+	if err := svcctl.ControlService(serviceName, "restart"); err != nil {
+		fmt.Fprintf(os.Stderr, "restart failed: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("restarted service", serviceName)
 }
 
 func handleServiceCmd(args []string) {
@@ -280,29 +307,44 @@ func handleServiceCmd(args []string) {
 			fmt.Fprintf(os.Stderr, "resolve executable: %v\n", err)
 			os.Exit(1)
 		}
+		instFlag, hasInstFlag := extractInstanceFlag(args[1:])
+		if !hasInstFlag {
+			instFlag = os.Getenv("DWR_INSTANCE")
+		}
+		instName := sanitizeInstance(instFlag)
+		_, serviceName := resolveInstanceNames(instName)
 		runArgs := append([]string{"run"}, args[1:]...)
+		if !hasInstFlag && instName != "" {
+			runArgs = append(runArgs, "--instance", instName)
+		}
+		desc := "dst-wg-relay Relay Node Agent"
+		if instName != "" {
+			desc += " (" + instName + ")"
+		}
 		if err := svcctl.InstallAutostart(svcctl.Spec{
-			Name:        svcctl.RelayServiceName,
-			Description: "dst-wg-relay Relay Node Agent",
+			Name:        serviceName,
+			Description: desc,
 			ExecPath:    exe,
 			Args:        runArgs,
 		}); err != nil {
 			fmt.Fprintf(os.Stderr, "install service failed: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Println("installed and enabled boot autostart for", svcctl.RelayServiceName)
+		fmt.Println("installed and enabled boot autostart for", serviceName)
 	case "uninstall":
-		if err := svcctl.UninstallAutostart(svcctl.RelayServiceName); err != nil {
+		_, serviceName := resolveInstanceNames(parseInstanceFlag("service uninstall", args[1:]))
+		if err := svcctl.UninstallAutostart(serviceName); err != nil {
 			fmt.Fprintf(os.Stderr, "uninstall failed: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Println("stopped and removed boot autostart for", svcctl.RelayServiceName)
+		fmt.Println("stopped and removed boot autostart for", serviceName)
 	case "start", "stop", "restart":
-		if err := svcctl.ControlService(svcctl.RelayServiceName, action); err != nil {
+		_, serviceName := resolveInstanceNames(parseInstanceFlag("service "+action, args[1:]))
+		if err := svcctl.ControlService(serviceName, action); err != nil {
 			fmt.Fprintf(os.Stderr, "service %s failed: %v\n", action, err)
 			os.Exit(1)
 		}
-		fmt.Printf("service %s %s succeeded\n", svcctl.RelayServiceName, action)
+		fmt.Printf("service %s %s succeeded\n", serviceName, action)
 	case "status":
 		handleStatusCmd(args[1:])
 	default:
@@ -313,12 +355,86 @@ func handleServiceCmd(args []string) {
 
 func printUsage() {
 	fmt.Print(`Usage:
-  relay-agent [run] [flags]             Start relay agent (supports --private, --enroll-token, etc.)
-  relay-agent status                    Show live running status and autostart state
-  relay-agent stop | restart            Stop or restart relay agent
+  relay-agent [run] [flags]             Start relay agent (supports --private, --enroll-token, --instance, etc.)
+  relay-agent status [--instance name]  Show live running status and autostart state
+  relay-agent stop | restart [--instance name]
   relay-agent service install [flags]   Install systemd (Linux) or Run autostart (Windows)
-  relay-agent service start|stop|restart|uninstall|status
+  relay-agent service start|stop|restart|uninstall|status [--instance name]
 `)
+}
+
+func sanitizeInstance(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	var b strings.Builder
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func resolveInstanceNames(instance string) (appName, serviceName string) {
+	inst := sanitizeInstance(instance)
+	if inst == "" {
+		return relayAppName, svcctl.RelayServiceName
+	}
+	return relayAppName + "-" + inst, svcctl.RelayServiceName + "-" + inst
+}
+
+func resolveNFTTable(explicit, instance, wgIface string) string {
+	if strings.TrimSpace(explicit) != "" {
+		return nft.SanitizeTableName(explicit)
+	}
+	if inst := sanitizeInstance(instance); inst != "" {
+		return nft.SanitizeTableName("dst_relay_" + inst)
+	}
+	if wg := strings.TrimSpace(wgIface); wg != "" && wg != "wg0" {
+		return nft.SanitizeTableName("dst_relay_" + wg)
+	}
+	return "dst_relay"
+}
+
+func relayIdentityKey(instance, nodeID string) string {
+	if inst := sanitizeInstance(instance); inst != "" {
+		return inst + "-" + nodeID
+	}
+	return nodeID
+}
+
+func parseInstanceFlag(cmd string, args []string) string {
+	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+	instance := fs.String("instance", envOr("DWR_INSTANCE", ""), "Optional instance name for multi-panel isolation")
+	_ = fs.Parse(args)
+	return *instance
+}
+
+func extractInstanceFlag(args []string) (string, bool) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "--instance" || a == "-instance" {
+			if i+1 < len(args) {
+				return args[i+1], true
+			}
+			return "", true
+		}
+		if strings.HasPrefix(a, "--instance=") {
+			return strings.TrimPrefix(a, "--instance="), true
+		}
+		if strings.HasPrefix(a, "-instance=") {
+			return strings.TrimPrefix(a, "-instance="), true
+		}
+	}
+	return "", false
 }
 
 func readWGPublicKey(iface string) (string, error) {

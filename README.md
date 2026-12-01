@@ -127,7 +127,31 @@ relay-agent service start | stop | restart | uninstall
 host-client stop
 ```
 
-### 4. 启动 Web 控制台开发服务器
+### 4. 单台服务器同时接入多个控制面板（方案 B：多实例隔离）
+使用 `--instance` 为每个面板分配独立的 WireGuard 接口、端口池、内网网段、测速端口与 `nftables` 表，互不干扰（一个面板释放节点不会影响另一面板）：
+
+```bash
+# 1. 初始化两个独立 WireGuard 接口（wg0 与 wg1）
+sudo ./deploy/relay-init/setup-relay.sh 51820 10.66.0.1/16 wg0
+sudo ./deploy/relay-init/setup-relay.sh 51821 10.67.0.1/16 wg1
+
+# 2. 分别安装为独立 systemd 实例
+sudo relay-agent service install --instance panel1 \
+  --control https://panel1.example.com --enroll-token <TOKEN1> \
+  --node-id hk-p1 --public-ip <公网IP> --wg-iface wg0 --wg-port 51820 \
+  --tunnel-cidr 10.66.0.0/16 --port-start 20000 --port-end 20499 --probe-listen :18080 --dns-proxy
+
+sudo relay-agent service install --instance panel2 \
+  --control https://panel2.example.com --enroll-token <TOKEN2> \
+  --node-id hk-p2 --public-ip <公网IP> --wg-iface wg1 --wg-port 51821 \
+  --tunnel-cidr 10.67.0.0/16 --port-start 20500 --port-end 20999 --probe-listen :18081 --dns-proxy
+
+# 3. 按实例名查看或启停
+relay-agent status --instance panel2
+sudo relay-agent service restart --instance panel2
+```
+
+### 5. 启动 Web 控制台开发服务器
 ```bash
 cd web/portal
 pnpm install

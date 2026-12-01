@@ -2,11 +2,11 @@
 set -euo pipefail
 
 # Bootstrap script for Ubuntu / Debian Linux relay servers.
-# Usage: sudo ./setup-relay.sh [WG_PORT=51820] [WG_ADDR=10.66.0.1/16]
+# Usage: sudo ./setup-relay.sh [WG_PORT=51820] [WG_ADDR=10.66.0.1/16] [WG_IFACE=wg0]
 
 WG_PORT="${1:-51820}"
 WG_ADDR="${2:-10.66.0.1/16}"
-WG_IFACE="wg0"
+WG_IFACE="${3:-wg0}"
 
 if [[ $EUID -ne 0 ]]; then
   echo "Please run as root (sudo)." >&2

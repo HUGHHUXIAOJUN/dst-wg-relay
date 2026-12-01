@@ -9,9 +9,9 @@ jobs:
   go-test-and-build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.22'
 
@@ -25,9 +25,20 @@ jobs:
         run: |
           mkdir -p bin
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o bin/control-server-linux-amd64 ./cmd/control-server
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o bin/control-server-linux-arm64 ./cmd/control-server
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o bin/relay-agent-linux-amd64 ./cmd/relay-agent
           GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o bin/relay-agent-linux-arm64 ./cmd/relay-agent
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o bin/host-client-linux-amd64 ./cmd/host-client
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o bin/host-client-linux-arm64 ./cmd/host-client
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o bin/host-client-windows-amd64.exe ./cmd/host-client
+
+      - name: Upload Binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: dst-wg-relay-binaries
+          path: bin/
+          if-no-files-found: error
+          retention-days: 14
 
   web-portal:
     runs-on: ubuntu-latest
@@ -35,13 +46,13 @@ jobs:
       run:
         working-directory: web/portal
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 11
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -51,3 +62,11 @@ jobs:
         run: |
           pnpm install
           pnpm build
+
+      - name: Upload Web Portal Dist
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-portal-dist
+          path: web/portal/dist/
+          if-no-files-found: error
+          retention-days: 14

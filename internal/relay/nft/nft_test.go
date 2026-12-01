@@ -44,3 +44,51 @@ func TestRenderScripts(t *testing.T) {
 		t.Fatalf("unexpected allow script: %s", allow)
 	}
 }
+
+func TestMultiInstanceIsolationRules(t *testing.T) {
+	if got := SanitizeTableName("dst-relay-panel2"); got != "dst_relay_panel2" {
+		t.Fatalf("unexpected sanitized table name: %q", got)
+	}
+	if got := SanitizeTableName("2nd"); got != "t_2nd" {
+		t.Fatalf("unexpected digit-prefixed table name: %q", got)
+	}
+	if got := SanitizeTableName(""); got != defaultTableName {
+		t.Fatalf("unexpected empty table fallback: %q", got)
+	}
+
+	scoped := RenderBaseRuleset(Config{
+		TableName:   "dst-relay-p2",
+		PublicIface: "eth0",
+		WGIface:     "wg1",
+		WGPort:      51821,
+		PortStart:   20500,
+		PortEnd:     20999,
+	})
+	for _, want := range []string{
+		`add table ip dst_relay_p2`,
+		`table ip dst_relay_p2`,
+		`iifname "eth0" udp dport 20500-20999 dnat ip to udp dport map @port_to_peer`,
+		`oifname "wg1" ct status dnat masquerade`,
+		`iifname "wg1" oifname "eth0" ip daddr @egress_whitelist accept`,
+		`iifname "wg1" oifname != "eth0" drop`,
+	} {
+		if !strings.Contains(scoped, want) {
+			t.Fatalf("scoped ruleset missing %q:\n%s", want, scoped)
+		}
+	}
+	if strings.Contains(scoped, `udp dport != 51821`) {
+		t.Fatalf("did not expect != WGPort when WGPort is outside port range:\n%s", scoped)
+	}
+
+	overlap := RenderBaseRuleset(Config{
+		TableName:   "dst_relay_overlap",
+		PublicIface: "eth0",
+		WGIface:     "wg1",
+		WGPort:      20550,
+		PortStart:   20500,
+		PortEnd:     20999,
+	})
+	if !strings.Contains(overlap, `iifname "eth0" udp dport != 20550 udp dport 20500-20999 dnat ip to udp dport map @port_to_peer`) {
+		t.Fatalf("expected WGPort exclusion when WGPort overlaps port range:\n%s", overlap)
+	}
+}

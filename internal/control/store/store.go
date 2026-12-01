@@ -1,0 +1,156 @@
+// Package store provides transactional state persistence for control-server.
+package store
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"dst-wg-relay/internal/pkg/proto"
+)
+
+// State represents the complete persisted control plane snapshot.
+type State struct {
+	Nodes   map[string]proto.NodeRecord  `json:"nodes"`
+	Tunnels map[string]proto.TunnelLease `json:"tunnels"`
+}
+
+// Store defines atomic read/modify transactions over control plane state.
+type Store interface {
+	Snapshot() State
+	Update(fn func(s *State) error) error
+}
+
+// JSONStore persists control state in memory and optionally flushes atomically to a JSON file.
+type JSONStore struct {
+	mu   sync.RWMutex
+	path string
+	state State
+}
+
+// NewJSONStore opens or initializes a JSON-backed store. An empty path keeps state memory-only.
+func NewJSONStore(path string) (*JSONStore, error) {
+	s := &JSONStore{
+		path: path,
+		state: State{
+			Nodes:   make(map[string]proto.NodeRecord),
+			Tunnels: make(map[string]proto.TunnelLease),
+		},
+	}
+	if path == "" {
+		return s, nil
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read store file: %w", err)
+	}
+	if len(data) == 0 {
+		return s, nil
+	}
+	var loaded State
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		return nil, fmt.Errorf("parse store json: %w", err)
+	}
+	if loaded.Nodes == nil {
+		loaded.Nodes = make(map[string]proto.NodeRecord)
+	}
+	if loaded.Tunnels == nil {
+		loaded.Tunnels = make(map[string]proto.TunnelLease)
+	}
+	for id, tun := range loaded.Tunnels {
+		if tun.Ports != nil {
+			portsCopy := make([]uint16, len(tun.Ports))
+			copy(portsCopy, tun.Ports)
+			tun.Ports = portsCopy
+			loaded.Tunnels[id] = tun
+		}
+	}
+	s.state = loaded
+	return s, nil
+}
+
+// Snapshot returns an isolated deep copy of current state.
+func (s *JSONStore) Snapshot() State {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneState(s.state)
+}
+
+// Update executes fn against an isolated draft state and commits atomically on success.
+func (s *JSONStore) Update(fn func(st *State) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	draft := cloneState(s.state)
+	if err := fn(&draft); err != nil {
+		return err
+	}
+	if s.path != "" {
+		if err := writeJSONAtomic(s.path, draft); err != nil {
+			return err
+		}
+	}
+	s.state = draft
+	return nil
+}
+
+func cloneState(src State) State {
+	out := State{
+		Nodes:   maps.Clone(src.Nodes),
+		Tunnels: make(map[string]proto.TunnelLease, len(src.Tunnels)),
+	}
+	if out.Nodes == nil {
+		out.Nodes = make(map[string]proto.NodeRecord)
+	}
+	for k, v := range src.Tunnels {
+		if v.Ports != nil {
+			portsCopy := make([]uint16, len(v.Ports))
+			copy(portsCopy, v.Ports)
+			v.Ports = portsCopy
+		}
+		out.Tunnels[k] = v
+	}
+	return out
+}
+
+func writeJSONAtomic(path string, st State) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create store dir: %w", err)
+	}
+	raw, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal state: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".state-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp state file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp state file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp state file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("replace state file: %w", err)
+	}
+	cleanup = false
+	return nil
+}

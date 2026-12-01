@@ -1,0 +1,32 @@
+# Binaries & build outputs
+/bin/
+/dist/
+*.exe
+*.dll
+*.sys
+*.so
+*.dylib
+*.test
+*.out
+
+# Local state & DB
+*.db
+*.db-wal
+*.db-shm
+/data/
+*.json.bak
+*.wg-relay.bak
+
+# Web / Node
+node_modules/
+web/portal/dist/
+web/desktop/dist/
+.vite/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+.env
+.env.*

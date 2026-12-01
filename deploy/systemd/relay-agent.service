@@ -1,0 +1,26 @@
+[Unit]
+Description=dst-wg-relay Relay Node Agent
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target wg-quick@wg0.service
+
+[Service]
+Type=simple
+ExecStart=/opt/dst-wg-relay/relay-agent \
+  --control https://control.example.com \
+  --admin-token CHANGE_ME_ADMIN_TOKEN \
+  --node-id hk-01 \
+  --name "HK Free Relay 01" \
+  --region HK-BGP \
+  --public-ip YOUR_PUBLIC_IP \
+  --public-iface eth0 \
+  --wg-iface wg0 \
+  --wg-port 51820 \
+  --port-start 20000 \
+  --port-end 21000 \
+  --dns-proxy \
+  --rate-mbps 10
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,158 @@
+// Package divert implements zero-allocation IPv4 packet rewriting, RFC 1624 incremental
+// checksum updates, and LAN/loopback bypass rules used by the Windows process splitter.
+package divert
+
+import (
+	"encoding/binary"
+	"errors"
+	"net/netip"
+)
+
+const (
+	ProtoTCP = 6
+	ProtoUDP = 17
+)
+
+var (
+	loopbackPrefix  = netip.MustParsePrefix("127.0.0.0/8")
+	rfc1918A        = netip.MustParsePrefix("10.0.0.0/8")
+	rfc1918B        = netip.MustParsePrefix("172.16.0.0/12")
+	rfc1918C        = netip.MustParsePrefix("192.168.0.0/16")
+	linkLocalPrefix = netip.MustParsePrefix("169.254.0.0/16")
+	multicastPrefix = netip.MustParsePrefix("224.0.0.0/4")
+	broadcastAddr   = netip.MustParseAddr("255.255.255.255")
+)
+
+// PacketTuple holds decoded IPv4 5-tuple fields for flow matching.
+type PacketTuple struct {
+	Proto   uint8
+	SrcIP   netip.Addr
+	DstIP   netip.Addr
+	SrcPort uint16
+	DstPort uint16
+}
+
+// ShouldBypassIP returns true if traffic toward dstIP must stay local instead of entering the WG tunnel.
+// serverTunnelIP (e.g. 10.66.0.1 for relay DNS/gateway) is explicitly exempted so it enters the tunnel.
+func ShouldBypassIP(dstIP netip.Addr, serverTunnelIP netip.Addr) bool {
+	if !dstIP.Is4() {
+		return true
+	}
+	if serverTunnelIP.IsValid() && dstIP == serverTunnelIP {
+		return false
+	}
+	if dstIP == broadcastAddr {
+		return true
+	}
+	for _, pfx := range []netip.Prefix{
+		loopbackPrefix,
+		rfc1918A,
+		rfc1918B,
+		rfc1918C,
+		linkLocalPrefix,
+		multicastPrefix,
+	} {
+		if pfx.Contains(dstIP) {
+			return true
+		}
+	}
+	return false
+}
+
+// InspectIPv4Tuple parses IPv4 addresses and TCP/UDP ports without heap allocations.
+func InspectIPv4Tuple(pkt []byte) (PacketTuple, error) {
+	if len(pkt) < 20 {
+		return PacketTuple{}, errors.New("packet shorter than ipv4 header")
+	}
+	if pkt[0]>>4 != 4 {
+		return PacketTuple{}, errors.New("not an ipv4 packet")
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl {
+		return PacketTuple{}, errors.New("invalid ipv4 ihl")
+	}
+	var srcBytes, dstBytes [4]byte
+	copy(srcBytes[:], pkt[12:16])
+	copy(dstBytes[:], pkt[16:20])
+
+	t := PacketTuple{
+		Proto: pkt[9],
+		SrcIP: netip.AddrFrom4(srcBytes),
+		DstIP: netip.AddrFrom4(dstBytes),
+	}
+	if (t.Proto == ProtoUDP || t.Proto == ProtoTCP) && len(pkt) >= ihl+4 {
+		t.SrcPort = binary.BigEndian.Uint16(pkt[ihl : ihl+2])
+		t.DstPort = binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4])
+	}
+	return t, nil
+}
+
+// RewriteIPv4Addrs replaces source and/or destination IPv4 addresses in-place and updates
+// IPv4 header checksum plus UDP/TCP pseudo-header checksums incrementally.
+func RewriteIPv4Addrs(pkt []byte, newSrc, newDst *netip.Addr) error {
+	if len(pkt) < 20 || pkt[0]>>4 != 4 {
+		return errors.New("invalid ipv4 packet")
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl {
+		return errors.New("invalid ipv4 ihl")
+	}
+
+	proto := pkt[9]
+	if newSrc != nil && newSrc.Is4() {
+		var oldSrc [4]byte
+		copy(oldSrc[:], pkt[12:16])
+		ns := newSrc.As4()
+		if oldSrc != ns {
+			copy(pkt[12:16], ns[:])
+			applyChecksumUpdate(pkt, ihl, proto, oldSrc, ns)
+		}
+	}
+	if newDst != nil && newDst.Is4() {
+		var oldDst [4]byte
+		copy(oldDst[:], pkt[16:20])
+		nd := newDst.As4()
+		if oldDst != nd {
+			copy(pkt[16:20], nd[:])
+			applyChecksumUpdate(pkt, ihl, proto, oldDst, nd)
+		}
+	}
+	return nil
+}
+
+func applyChecksumUpdate(pkt []byte, ihl int, proto uint8, oldAddr, newAddr [4]byte) {
+	ipHC := binary.BigEndian.Uint16(pkt[10:12])
+	binary.BigEndian.PutUint16(pkt[10:12], adjustChecksum32(ipHC, oldAddr, newAddr))
+
+	switch proto {
+	case ProtoUDP:
+		if len(pkt) >= ihl+8 {
+			udpHC := binary.BigEndian.Uint16(pkt[ihl+6 : ihl+8])
+			// UDP checksum 0x0000 means disabled in IPv4; leave disabled if 0.
+			if udpHC != 0 {
+				updated := adjustChecksum32(udpHC, oldAddr, newAddr)
+				if updated == 0 {
+					updated = 0xFFFF
+				}
+				binary.BigEndian.PutUint16(pkt[ihl+6:ihl+8], updated)
+			}
+		}
+	case ProtoTCP:
+		if len(pkt) >= ihl+18 {
+			tcpHC := binary.BigEndian.Uint16(pkt[ihl+16 : ihl+18])
+			binary.BigEndian.PutUint16(pkt[ihl+16:ihl+18], adjustChecksum32(tcpHC, oldAddr, newAddr))
+		}
+	}
+}
+
+func adjustChecksum32(hc uint16, oldBytes, newBytes [4]byte) uint16 {
+	sum := uint32(^hc)
+	sum += uint32(^binary.BigEndian.Uint16(oldBytes[0:2]))
+	sum += uint32(^binary.BigEndian.Uint16(oldBytes[2:4]))
+	sum += uint32(binary.BigEndian.Uint16(newBytes[0:2]))
+	sum += uint32(binary.BigEndian.Uint16(newBytes[2:4]))
+	for (sum >> 16) != 0 {
+		sum = (sum & 0xFFFF) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}

@@ -1,0 +1,35 @@
+version: '3'
+
+tasks:
+  test:
+    desc: Run all Go unit tests
+    cmds:
+      - go test -v ./...
+
+  vet:
+    desc: Run go vet
+    cmds:
+      - go vet ./...
+
+  build-control:
+    desc: Build control-server
+    cmds:
+      - go build -o bin/control-server ./cmd/control-server
+
+  build-relay-linux:
+    desc: Cross-compile relay-agent for Linux amd64 & arm64
+    cmds:
+      - GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o bin/relay-agent-linux-amd64 ./cmd/relay-agent
+      - GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o bin/relay-agent-linux-arm64 ./cmd/relay-agent
+
+  build-client-windows:
+    desc: Cross-compile host-client for Windows amd64
+    cmds:
+      - GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o bin/host-client-windows-amd64.exe ./cmd/host-client
+
+  build-web:
+    desc: Build web portal frontend
+    dir: web/portal
+    cmds:
+      - pnpm install
+      - pnpm build

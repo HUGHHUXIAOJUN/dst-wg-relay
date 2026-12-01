@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	ProtoTCP = 6
-	ProtoUDP = 17
+	ProtoICMP = 1
+	ProtoTCP  = 6
+	ProtoUDP  = 17
 )
 
 var (
@@ -231,6 +232,61 @@ func adjustChecksum32(hc uint16, oldBytes, newBytes [4]byte) uint16 {
 	sum += uint32(^binary.BigEndian.Uint16(oldBytes[2:4]))
 	sum += uint32(binary.BigEndian.Uint16(newBytes[0:2]))
 	sum += uint32(binary.BigEndian.Uint16(newBytes[2:4]))
+	return foldChecksum(sum)
+}
+
+// BuildICMPEchoReply constructs an ICMPv4 Echo Reply (type 0) when req is an IPv4
+// ICMPv4 Echo Request (type 8) addressed to localWGIP. Used so userspace memory TUNs
+// answer relay tunnel latency pings without needing an OS virtual adapter.
+func BuildICMPEchoReply(req []byte, localWGIP netip.Addr) ([]byte, bool) {
+	if len(req) < 28 || req[0]>>4 != 4 || req[9] != ProtoICMP {
+		return nil, false
+	}
+	ihl := int(req[0]&0x0F) * 4
+	if ihl < 20 || len(req) < ihl+8 {
+		return nil, false
+	}
+	totalLen := int(binary.BigEndian.Uint16(req[2:4]))
+	if totalLen >= ihl+8 && totalLen <= len(req) {
+		req = req[:totalLen]
+	}
+	if localWGIP.Is4() {
+		var dst [4]byte
+		copy(dst[:], req[16:20])
+		if netip.AddrFrom4(dst) != localWGIP {
+			return nil, false
+		}
+	}
+	// Only answer ICMP Echo Request (type 8, code 0).
+	if req[ihl] != 8 || req[ihl+1] != 0 {
+		return nil, false
+	}
+
+	reply := make([]byte, len(req))
+	copy(reply, req)
+	// Swap IPv4 source and destination addresses.
+	copy(reply[12:16], req[16:20])
+	copy(reply[16:20], req[12:16])
+	reply[8] = 64
+	reply[10], reply[11] = 0, 0
+	binary.BigEndian.PutUint16(reply[10:12], InternetChecksum(reply[:ihl]))
+
+	reply[ihl] = 0 // Echo Reply
+	reply[ihl+1] = 0
+	reply[ihl+2], reply[ihl+3] = 0, 0
+	binary.BigEndian.PutUint16(reply[ihl+2:ihl+4], InternetChecksum(reply[ihl:]))
+	return reply, true
+}
+
+// InternetChecksum computes RFC 1071 16-bit one's-complement checksum over b.
+func InternetChecksum(b []byte) uint16 {
+	var sum uint32
+	for i := 0; i+1 < len(b); i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(b[i : i+2]))
+	}
+	if len(b)%2 == 1 {
+		sum += uint32(b[len(b)-1]) << 8
+	}
 	return foldChecksum(sum)
 }
 

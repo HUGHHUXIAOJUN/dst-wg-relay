@@ -31,6 +31,44 @@ const backendOnline = ref(false)
 const errorMsg = ref('')
 const noticeMsg = ref('')
 
+const REFRESH_COOLDOWN_SEC = 5
+const PROBE_COOLDOWN_SEC = 15
+const MAX_PROBE_CONCURRENCY = 4
+
+const refreshCooldown = ref(0)
+const probeCooldown = ref(0)
+const knownOnlineNodeIds = ref<Record<string, true>>({})
+let refreshCooldownTimer: number | undefined
+let probeCooldownTimer: number | undefined
+
+function startCooldown(kind: 'refresh' | 'probe', seconds: number) {
+  const isRefresh = kind === 'refresh'
+  const prevTimer = isRefresh ? refreshCooldownTimer : probeCooldownTimer
+  if (prevTimer !== undefined) {
+    window.clearInterval(prevTimer)
+  }
+  const target = isRefresh ? refreshCooldown : probeCooldown
+  target.value = seconds
+  const id = window.setInterval(() => {
+    if (target.value <= 1) {
+      target.value = 0
+      window.clearInterval(id)
+      if (isRefresh && refreshCooldownTimer === id) {
+        refreshCooldownTimer = undefined
+      } else if (!isRefresh && probeCooldownTimer === id) {
+        probeCooldownTimer = undefined
+      }
+      return
+    }
+    target.value -= 1
+  }, 1000)
+  if (isRefresh) {
+    refreshCooldownTimer = id
+  } else {
+    probeCooldownTimer = id
+  }
+}
+
 // 登录 / 注册弹窗状态
 const showAuthModal = ref(false)
 const authMode = ref<'login' | 'register'>('login')
@@ -59,21 +97,57 @@ function canKickTunnel(t: TunnelLease): boolean {
   return manageableNodeIds.value.has(t.node_id)
 }
 
-async function probeAllNodes() {
+async function probeAllNodes(onlyUnmeasured = false) {
+  if (probing.value) {
+    return
+  }
+  for (const node of nodes.value) {
+    if (!node.online || !node.probe_url) {
+      userToRelayMs.value[node.node_id] = null
+    }
+  }
+  const targets = nodes.value.filter(
+    (node) =>
+      node.online &&
+      Boolean(node.probe_url) &&
+      (!onlyUnmeasured || userToRelayMs.value[node.node_id] === undefined),
+  )
+  if (targets.length === 0) {
+    return
+  }
+
   probing.value = true
   try {
-    await Promise.all(
-      nodes.value.map(async (node) => {
-        if (!node.online || !node.probe_url) {
+    let cursor = 0
+    const workerCount = Math.min(MAX_PROBE_CONCURRENCY, targets.length)
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (cursor < targets.length) {
+        const node = targets[cursor++]
+        const probeURL = node.probe_url
+        if (!probeURL) {
           userToRelayMs.value[node.node_id] = null
-          return
+          continue
         }
         userToRelayMs.value[node.node_id] = undefined
-        userToRelayMs.value[node.node_id] = await probeRelayTCP(node.probe_url)
-      }),
-    )
+        userToRelayMs.value[node.node_id] = await probeRelayTCP(probeURL)
+      }
+    })
+    await Promise.all(workers)
   } finally {
     probing.value = false
+  }
+}
+
+async function manualProbeAll() {
+  if (probing.value || loading.value || !backendOnline.value || probeCooldown.value > 0) {
+    return
+  }
+  try {
+    await probeAllNodes(false)
+  } finally {
+    if (backendOnline.value) {
+      startCooldown('probe', PROBE_COOLDOWN_SEC)
+    }
   }
 }
 
@@ -86,19 +160,46 @@ async function refreshAll() {
     const scope = me ? nodeScope.value : 'public'
     const [nodeList, gameList, tunnelList] = await Promise.all([
       fetchNodes(scope),
-      fetchGames(),
+      games.value.length === 0 ? fetchGames() : Promise.resolve(games.value),
       fetchTunnels(),
     ])
+    const activeIds = new Set(nodeList.map((n) => n.node_id))
+    for (const id of Object.keys(userToRelayMs.value)) {
+      if (!activeIds.has(id)) {
+        delete userToRelayMs.value[id]
+      }
+    }
+    const nextOnline: Record<string, true> = {}
+    for (const node of nodeList) {
+      if (node.online) {
+        nextOnline[node.node_id] = true
+        if (!knownOnlineNodeIds.value[node.node_id] && userToRelayMs.value[node.node_id] === null) {
+          userToRelayMs.value[node.node_id] = undefined
+        }
+      }
+    }
+    knownOnlineNodeIds.value = nextOnline
     nodes.value = nodeList
     games.value = gameList
     tunnels.value = tunnelList
     backendOnline.value = true
-    void probeAllNodes()
+    void probeAllNodes(true)
   } catch (err) {
     backendOnline.value = false
     errorMsg.value = err instanceof Error ? err.message : String(err)
   } finally {
     loading.value = false
+  }
+}
+
+async function manualRefresh() {
+  if (loading.value || refreshCooldown.value > 0) {
+    return
+  }
+  try {
+    await refreshAll()
+  } finally {
+    startCooldown('refresh', backendOnline.value ? REFRESH_COOLDOWN_SEC : 2)
   }
 }
 
@@ -197,11 +298,15 @@ onMounted(() => {
         <span :class="['badge', backendOnline ? 'badge-ok' : 'badge-off']">
           {{ backendOnline ? '控制面在线' : '未连接控制面 (本地预览)' }}
         </span>
-        <button class="btn" :disabled="probing || !backendOnline" @click="probeAllNodes">
-          {{ probing ? '测速中...' : '重测节点延迟' }}
+        <button
+          class="btn"
+          :disabled="probing || loading || !backendOnline || probeCooldown > 0"
+          @click="manualProbeAll"
+        >
+          {{ probing ? '测速中...' : probeCooldown > 0 ? `重测节点延迟 (${probeCooldown}s)` : '重测节点延迟' }}
         </button>
-        <button class="btn" :disabled="loading" @click="refreshAll">
-          {{ loading ? '刷新中...' : '刷新状态' }}
+        <button class="btn" :disabled="loading || refreshCooldown > 0" @click="manualRefresh">
+          {{ loading ? '刷新中...' : refreshCooldown > 0 ? `刷新状态 (${refreshCooldown}s)` : '刷新状态' }}
         </button>
         <template v-if="currentUser">
           <span class="badge badge-private">

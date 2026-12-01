@@ -55,7 +55,7 @@ func (e *WireGuardEngine) Start(ctx context.Context, lease proto.TunnelLease, pr
 		return fmt.Errorf("resolve relay endpoint %q: %w", lease.NodePublicIP, err)
 	}
 
-	mTun := newMemoryTUN(wgTunnelMTU)
+	mTun := newMemoryTUN(wgTunnelMTU, clientWGIP)
 	wgLogLevel := device.LogLevelError
 	wgLogger := device.NewLogger(wgLogLevel, "[wg] ")
 	dev := device.NewDevice(mTun, conn.NewDefaultBind(), wgLogger)
@@ -147,20 +147,22 @@ func resolveIPv4(host string) (netip.Addr, error) {
 }
 
 type memoryTUN struct {
-	mtu       int
-	outbound  chan []byte
-	closed    chan struct{}
-	events    chan tun.Event
-	closeOnce sync.Once
-	injector  atomic.Pointer[divert.PacketInjector]
+	mtu        int
+	clientWGIP netip.Addr
+	outbound   chan []byte
+	closed     chan struct{}
+	events     chan tun.Event
+	closeOnce  sync.Once
+	injector   atomic.Pointer[divert.PacketInjector]
 }
 
-func newMemoryTUN(mtu int) *memoryTUN {
+func newMemoryTUN(mtu int, clientWGIP netip.Addr) *memoryTUN {
 	m := &memoryTUN{
-		mtu:      mtu,
-		outbound: make(chan []byte, 512),
-		closed:   make(chan struct{}),
-		events:   make(chan tun.Event, 2),
+		mtu:        mtu,
+		clientWGIP: clientWGIP,
+		outbound:   make(chan []byte, 512),
+		closed:     make(chan struct{}),
+		events:     make(chan tun.Event, 2),
 	}
 	m.events <- tun.EventUp
 	return m
@@ -227,8 +229,13 @@ func (m *memoryTUN) Write(bufs [][]byte, offset int) (int, error) {
 		if len(buf) <= offset {
 			continue
 		}
+		pkt := buf[offset:]
+		if reply, handled := divert.BuildICMPEchoReply(pkt, m.clientWGIP); handled {
+			_ = m.EnqueueOutbound(reply)
+			continue
+		}
 		if injPtr != nil {
-			_ = (*injPtr).InjectInbound(buf[offset:])
+			_ = (*injPtr).InjectInbound(pkt)
 		}
 	}
 	return len(bufs), nil

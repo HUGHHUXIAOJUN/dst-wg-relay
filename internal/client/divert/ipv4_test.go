@@ -6,20 +6,6 @@ import (
 	"testing"
 )
 
-func internetChecksum(b []byte) uint16 {
-	var sum uint32
-	for i := 0; i+1 < len(b); i += 2 {
-		sum += uint32(binary.BigEndian.Uint16(b[i : i+2]))
-	}
-	if len(b)%2 == 1 {
-		sum += uint32(b[len(b)-1]) << 8
-	}
-	for (sum >> 16) != 0 {
-		sum = (sum & 0xFFFF) + (sum >> 16)
-	}
-	return ^uint16(sum)
-}
-
 func udpChecksum(src, dst [4]byte, udpSegment []byte) uint16 {
 	pseudo := make([]byte, 12+len(udpSegment))
 	copy(pseudo[0:4], src[:])
@@ -27,7 +13,7 @@ func udpChecksum(src, dst [4]byte, udpSegment []byte) uint16 {
 	pseudo[9] = ProtoUDP
 	binary.BigEndian.PutUint16(pseudo[10:12], uint16(len(udpSegment)))
 	copy(pseudo[12:], udpSegment)
-	cs := internetChecksum(pseudo)
+	cs := InternetChecksum(pseudo)
 	if cs == 0 {
 		return 0xFFFF
 	}
@@ -60,7 +46,7 @@ func TestRewriteIPv4AddrsUpdatesChecksumsAccurately(t *testing.T) {
 	pkt[9] = ProtoUDP
 	copy(pkt[12:16], []byte{192, 168, 1, 10})
 	copy(pkt[16:20], []byte{54, 12, 34, 56})
-	binary.BigEndian.PutUint16(pkt[10:12], internetChecksum(pkt[:20]))
+	binary.BigEndian.PutUint16(pkt[10:12], InternetChecksum(pkt[:20]))
 
 	binary.BigEndian.PutUint16(pkt[20:22], 20001)
 	binary.BigEndian.PutUint16(pkt[22:24], 443)
@@ -74,7 +60,7 @@ func TestRewriteIPv4AddrsUpdatesChecksumsAccurately(t *testing.T) {
 	}
 
 	// Verify IPv4 header checksum recomputes to 0
-	if got := internetChecksum(pkt[:20]); got != 0 {
+	if got := InternetChecksum(pkt[:20]); got != 0 {
 		t.Fatalf("expected valid IPv4 header checksum after rewrite, got %#04x", got)
 	}
 	// Verify UDP checksum recomputes cleanly against new source IP
@@ -95,7 +81,7 @@ func tcpChecksum(src, dst [4]byte, tcpSegment []byte) uint16 {
 	pseudo[9] = ProtoTCP
 	binary.BigEndian.PutUint16(pseudo[10:12], uint16(len(tcpSegment)))
 	copy(pseudo[12:], tcpSegment)
-	return internetChecksum(pseudo)
+	return InternetChecksum(pseudo)
 }
 
 func TestClampTCPMSSAndExtractDNS(t *testing.T) {
@@ -107,7 +93,7 @@ func TestClampTCPMSSAndExtractDNS(t *testing.T) {
 	pkt[9] = ProtoTCP
 	copy(pkt[12:16], []byte{10, 66, 0, 2})
 	copy(pkt[16:20], []byte{54, 12, 34, 56})
-	binary.BigEndian.PutUint16(pkt[10:12], internetChecksum(pkt[:20]))
+	binary.BigEndian.PutUint16(pkt[10:12], InternetChecksum(pkt[:20]))
 
 	binary.BigEndian.PutUint16(pkt[20:22], 51000)
 	binary.BigEndian.PutUint16(pkt[22:24], 443)
@@ -160,5 +146,52 @@ func TestClampTCPMSSAndExtractDNS(t *testing.T) {
 	domain, ok := ExtractDNSQueryDomain(dnsPkt)
 	if !ok || domain != "lobby-v2-us.klei.com" {
 		t.Fatalf("ExtractDNSQueryDomain got (%q, %v), want lobby-v2-us.klei.com", domain, ok)
+	}
+}
+
+func TestBuildICMPEchoReply(t *testing.T) {
+	localIP := netip.MustParseAddr("10.66.0.2")
+	payload := []byte("pingdata")
+	req := make([]byte, 20+8+len(payload))
+	req[0] = 0x45
+	binary.BigEndian.PutUint16(req[2:4], uint16(len(req)))
+	req[8] = 64
+	req[9] = ProtoICMP
+	copy(req[12:16], []byte{10, 66, 0, 1})
+	copy(req[16:20], []byte{10, 66, 0, 2})
+	binary.BigEndian.PutUint16(req[10:12], InternetChecksum(req[:20]))
+	req[20] = 8 // Echo Request
+	binary.BigEndian.PutUint16(req[24:26], 0x1234)
+	binary.BigEndian.PutUint16(req[26:28], 7)
+	copy(req[28:], payload)
+	binary.BigEndian.PutUint16(req[22:24], InternetChecksum(req[20:]))
+
+	reply, ok := BuildICMPEchoReply(req, localIP)
+	if !ok {
+		t.Fatal("expected BuildICMPEchoReply to accept Echo Request to 10.66.0.2")
+	}
+	if reply[20] != 0 || reply[21] != 0 {
+		t.Fatalf("expected Echo Reply type=0 code=0, got %d/%d", reply[20], reply[21])
+	}
+	if string(reply[28:]) != "pingdata" {
+		t.Fatalf("unexpected ICMP payload: %q", string(reply[28:]))
+	}
+	if got := InternetChecksum(reply[:20]); got != 0 {
+		t.Fatalf("invalid reply IP checksum: %#04x", got)
+	}
+	if got := InternetChecksum(reply[20:]); got != 0 {
+		t.Fatalf("invalid reply ICMP checksum: %#04x", got)
+	}
+	tup, _ := InspectIPv4Tuple(reply)
+	if tup.SrcIP != localIP || tup.DstIP != netip.MustParseAddr("10.66.0.1") {
+		t.Fatalf("unexpected swapped ICMP addresses: %+v", tup)
+	}
+
+	// Non-matching destination IP or Echo Reply itself must be ignored
+	if _, ok := BuildICMPEchoReply(req, netip.MustParseAddr("10.66.0.9")); ok {
+		t.Fatal("expected mismatched local IP to be ignored")
+	}
+	if _, ok := BuildICMPEchoReply(reply, localIP); ok {
+		t.Fatal("expected Echo Reply type=0 to be ignored")
 	}
 }

@@ -2,10 +2,13 @@ package tunnel
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"net/netip"
 	"os"
 	"strings"
 	"testing"
+
+	"dst-wg-relay/internal/client/divert"
 )
 
 func TestWireGuardKeyHexAndIPC(t *testing.T) {
@@ -49,7 +52,8 @@ func (f *fakeInjector) InjectInbound(pkt []byte) error {
 }
 
 func TestMemoryTUNReadWriteAndCloseIdempotent(t *testing.T) {
-	m := newMemoryTUN(1420)
+	clientIP := netip.MustParseAddr("10.66.0.2")
+	m := newMemoryTUN(1420, clientIP)
 	inj := &fakeInjector{}
 	m.SetInjector(inj)
 
@@ -73,6 +77,32 @@ func TestMemoryTUNReadWriteAndCloseIdempotent(t *testing.T) {
 	}
 	if len(inj.packets) != 1 || len(inj.packets[0]) != 4 || inj.packets[0][0] != 1 {
 		t.Fatalf("unexpected injected packets: %+v", inj.packets)
+	}
+
+	// Writing an ICMP Echo Request to clientWGIP must answer directly in memory (not go to WinDivert)
+	icmpReq := make([]byte, 8+28)
+	pkt := icmpReq[8:]
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], 28)
+	pkt[8] = 64
+	pkt[9] = divert.ProtoICMP
+	copy(pkt[12:16], []byte{10, 66, 0, 1})
+	copy(pkt[16:20], []byte{10, 66, 0, 2})
+	binary.BigEndian.PutUint16(pkt[10:12], divert.InternetChecksum(pkt[:20]))
+	pkt[20] = 8
+	binary.BigEndian.PutUint16(pkt[22:24], divert.InternetChecksum(pkt[20:]))
+	if wn, err := m.Write([][]byte{icmpReq}, 8); err != nil || wn != 1 {
+		t.Fatalf("Write ICMP got wn=%d err=%v", wn, err)
+	}
+	if len(inj.packets) != 1 {
+		t.Fatalf("ICMP request should not be forwarded to injector, got %d packets", len(inj.packets))
+	}
+	n, err = m.Read(bufs, sizes, 0)
+	if err != nil || n != 1 || sizes[0] != 28 {
+		t.Fatalf("expected ICMP Echo Reply on Read, got n=%d sizes=%v err=%v", n, sizes, err)
+	}
+	if bufs[0][20] != 0 {
+		t.Fatalf("expected ICMP Echo Reply type=0, got %d", bufs[0][20])
 	}
 
 	if addr, err := resolveIPv4("1.95.127.5"); err != nil || addr != netip.MustParseAddr("1.95.127.5") {

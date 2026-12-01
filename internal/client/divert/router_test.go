@@ -17,7 +17,7 @@ func buildUDPPacket(src, dst [4]byte, srcPort, dstPort uint16, payload []byte) [
 	pkt[9] = ProtoUDP
 	copy(pkt[12:16], src[:])
 	copy(pkt[16:20], dst[:])
-	binary.BigEndian.PutUint16(pkt[10:12], internetChecksum(pkt[:20]))
+	binary.BigEndian.PutUint16(pkt[10:12], InternetChecksum(pkt[:20]))
 	binary.BigEndian.PutUint16(pkt[20:22], srcPort)
 	binary.BigEndian.PutUint16(pkt[22:24], dstPort)
 	binary.BigEndian.PutUint16(pkt[24:26], uint16(8+len(payload)))

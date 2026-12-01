@@ -81,11 +81,9 @@ func (DryRunProber) ProbeHostMS(_ context.Context, clientWGIP string) (int, bool
 	return 18 + int(b[3]%20), true
 }
 
-// ServeHTTPPing exposes a minimal CORS-enabled HTTP /ping endpoint on listenAddr so the
-// web portal can measure User Browser -> Relay Node TCP reference latency directly.
-func ServeHTTPPing(ctx context.Context, listenAddr, nodeID string, logger *slog.Logger) error {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/ping", func(w http.ResponseWriter, r *http.Request) {
+func newPingHandler(nodeID string, maxReq int, window time.Duration, logger *slog.Logger) http.Handler {
+	limiter := newIPRateLimiter(maxReq, window)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
@@ -94,7 +92,19 @@ func ServeHTTPPing(ctx context.Context, listenAddr, nodeID string, logger *slog.
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if allowed, retryAfter := limiter.Allow(extractClientIP(r.RemoteAddr), time.Now()); !allowed {
+			writePingRateLimited(w, r, logger, retryAfter)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status":   "ok",
 			"node_id":  nodeID,
@@ -103,6 +113,13 @@ func ServeHTTPPing(ctx context.Context, listenAddr, nodeID string, logger *slog.
 			"time":     time.Now().UTC(),
 		})
 	})
+}
+
+// ServeHTTPPing exposes a minimal CORS-enabled HTTP /ping endpoint on listenAddr so the
+// web portal can measure User Browser -> Relay Node TCP reference latency directly.
+func ServeHTTPPing(ctx context.Context, listenAddr, nodeID string, logger *slog.Logger) error {
+	mux := http.NewServeMux()
+	mux.Handle("/ping", newPingHandler(nodeID, defaultPingMaxRequests, defaultPingWindow, logger))
 
 	srv := &http.Server{
 		Addr:              listenAddr,

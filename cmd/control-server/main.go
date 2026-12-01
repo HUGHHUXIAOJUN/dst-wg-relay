@@ -22,6 +22,8 @@ func main() {
 	adminToken := flag.String("admin-token", envOr("DWR_ADMIN_TOKEN", "dev-admin-secret"), "Bearer token required by relay-agent endpoints")
 	webDir := flag.String("web-dir", envOr("DWR_WEB_DIR", "./web/portal/dist"), "Optional built web portal directory to serve")
 	leaseTTL := flag.Duration("lease-ttl", 3*time.Minute, "Tunnel lease expiration without client heartbeat")
+	nodeOfflineAfter := flag.Duration("node-offline-after", 90*time.Second, "Duration without node heartbeat before marking offline")
+	nodeEvictAfter := flag.Duration("node-evict-after", 10*time.Minute, "Duration without node heartbeat before evicting dead node and orphan tunnels (<0 disables)")
 	maxPerUser := flag.Int("max-tunnels-per-user", 2, "Maximum concurrent active tunnels per user")
 	flag.Parse()
 
@@ -35,6 +37,8 @@ func main() {
 
 	cfg := allocator.DefaultConfig()
 	cfg.LeaseTTL = *leaseTTL
+	cfg.NodeOfflineAfter = *nodeOfflineAfter
+	cfg.NodeEvictAfter = *nodeEvictAfter
 	cfg.MaxTunnelsPerUser = *maxPerUser
 	alloc := allocator.New(st, cfg)
 
@@ -68,8 +72,8 @@ func main() {
 			case <-ctx.Done():
 				return
 			case now := <-ticker.C:
-				if swept := alloc.SweepExpired(now); swept > 0 {
-					logger.Info("swept expired tunnel leases", "count", swept)
+				if sweptTunnels, evictedNodes := alloc.SweepExpired(now); sweptTunnels > 0 || evictedNodes > 0 {
+					logger.Info("swept expired state", "tunnels_removed", sweptTunnels, "nodes_evicted", evictedNodes)
 				}
 			}
 		}

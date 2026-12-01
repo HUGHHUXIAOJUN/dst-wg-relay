@@ -15,8 +15,9 @@ import (
 
 // State represents the complete persisted control plane snapshot.
 type State struct {
-	Nodes   map[string]proto.NodeRecord  `json:"nodes"`
-	Tunnels map[string]proto.TunnelLease `json:"tunnels"`
+	Nodes        map[string]proto.NodeRecord  `json:"nodes"`
+	Tunnels      map[string]proto.TunnelLease `json:"tunnels"`
+	RevokedNodes map[string]string            `json:"revoked_nodes,omitempty"`
 }
 
 // Store defines atomic read/modify transactions over control plane state.
@@ -37,8 +38,9 @@ func NewJSONStore(path string) (*JSONStore, error) {
 	s := &JSONStore{
 		path: path,
 		state: State{
-			Nodes:   make(map[string]proto.NodeRecord),
-			Tunnels: make(map[string]proto.TunnelLease),
+			Nodes:        make(map[string]proto.NodeRecord),
+			Tunnels:      make(map[string]proto.TunnelLease),
+			RevokedNodes: make(map[string]string),
 		},
 	}
 	if path == "" {
@@ -63,6 +65,9 @@ func NewJSONStore(path string) (*JSONStore, error) {
 	}
 	if loaded.Tunnels == nil {
 		loaded.Tunnels = make(map[string]proto.TunnelLease)
+	}
+	if loaded.RevokedNodes == nil {
+		loaded.RevokedNodes = make(map[string]string)
 	}
 	for id, tun := range loaded.Tunnels {
 		if tun.Ports != nil {
@@ -103,11 +108,15 @@ func (s *JSONStore) Update(fn func(st *State) error) error {
 
 func cloneState(src State) State {
 	out := State{
-		Nodes:   maps.Clone(src.Nodes),
-		Tunnels: make(map[string]proto.TunnelLease, len(src.Tunnels)),
+		Nodes:        maps.Clone(src.Nodes),
+		Tunnels:      make(map[string]proto.TunnelLease, len(src.Tunnels)),
+		RevokedNodes: maps.Clone(src.RevokedNodes),
 	}
 	if out.Nodes == nil {
 		out.Nodes = make(map[string]proto.NodeRecord)
+	}
+	if out.RevokedNodes == nil {
+		out.RevokedNodes = make(map[string]string)
 	}
 	for k, v := range src.Tunnels {
 		if v.Ports != nil {

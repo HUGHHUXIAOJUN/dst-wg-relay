@@ -60,6 +60,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/nodes/register", s.requireAdmin(s.handleRegisterNode))
 	s.mux.HandleFunc("POST /api/v1/nodes/{id}/heartbeat", s.requireAdmin(s.handleHeartbeatNode))
 	s.mux.HandleFunc("GET /api/v1/nodes/{id}/snapshot", s.requireAdmin(s.handleNodeSnapshot))
+	s.mux.HandleFunc("DELETE /api/v1/nodes/{id}", s.requireAdmin(s.handleDeleteNode))
+	s.mux.HandleFunc("POST /api/v1/nodes/{id}/revoke", s.requireAdmin(s.handleRevokeNode))
+	s.mux.HandleFunc("POST /api/v1/nodes/{id}/unrevoke", s.requireAdmin(s.handleUnrevokeNode))
 
 	s.mux.HandleFunc("POST /api/v1/tunnels/allocate", s.handleAllocateTunnel)
 	s.mux.HandleFunc("POST /api/v1/tunnels/{id}/heartbeat", s.handleHeartbeatTunnel)
@@ -124,6 +127,40 @@ func (s *Server) handleNodeSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.PathValue("id")
+	if err := s.alloc.DeleteNode(nodeID); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"deleted_node": nodeID})
+}
+
+func (s *Server) handleRevokeNode(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.PathValue("id")
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := decodeJSONOptional(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if err := s.alloc.RevokeNode(nodeID, req.Reason); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"revoked_node": nodeID})
+}
+
+func (s *Server) handleUnrevokeNode(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.PathValue("id")
+	if err := s.alloc.UnrevokeNode(nodeID); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"unrevoked_node": nodeID})
 }
 
 func (s *Server) handleAllocateTunnel(w http.ResponseWriter, r *http.Request) {
@@ -243,6 +280,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 	case errors.Is(err, allocator.ErrNodeNotFound), errors.Is(err, allocator.ErrTunnelNotFound):
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
+	case errors.Is(err, allocator.ErrNodeRevoked):
+		writeError(w, http.StatusForbidden, "node_revoked", err.Error())
 	case errors.Is(err, allocator.ErrNodeOffline):
 		writeError(w, http.StatusServiceUnavailable, "node_offline", err.Error())
 	case errors.Is(err, allocator.ErrQuotaExceeded):

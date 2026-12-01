@@ -141,9 +141,10 @@
 1. **DNS/防火墙增强**：
    - 将 Steam 运行时用到的实际 CM / SDR 域名或端口段抓包核实并补充进 `internal/pkg/gamespec/gamespec.go`，避免某地区 Steam 认证超时。
    - 在 `nftables` 和 `tc` 上增加针对单 Peer 的 UDP Flood 速率限制与防僵尸连接主动剔除。
-2. **控制面切换真实数据库 & 用户鉴权**：
+2. **控制面切换真实数据库、用户与节点独立鉴权**：
    - 基于 `internal/control/store/schema.sql` 接入 SQLite（`modernc.org/sqlite`）或 PostgreSQL（`pgx`）。
    - 接入正式账号登录（邮箱/GitHub/QQ 扫码）和单账号最大端口数/房间数配额限制。
+   - **公益节点独立 Token 体系**：把目前所有中转节点共用的单个 `--admin-token` 升级为“每台公益节点独立签发 `node_token`”（写入数据库并支持后台随时吊销）。当第三方贡献的公益机到期弃用后，直接吊销其专属 Token 即可彻底切断认证权限（即使不共用同一个 `node_id` 也无法再注册，且不影响其他在线节点）。
 3. **客户端打包升级（Wails v2）**：
    - 将 `cmd/host-client` 与 `web/desktop` 用 Wails v2 打包成桌面客户端，加上 Windows UAC 清单或拆成系统服务，做好数字签名或尽量规避杀软误报。
 4. **控制面与 Relay 通信升级**：

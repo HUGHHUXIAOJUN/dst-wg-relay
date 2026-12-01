@@ -20,6 +20,7 @@ import (
 var (
 	ErrNodeNotFound     = errors.New("node not found")
 	ErrNodeOffline      = errors.New("node is offline")
+	ErrNodeRevoked      = errors.New("node is revoked")
 	ErrTunnelNotFound   = errors.New("tunnel not found")
 	ErrQuotaExceeded    = errors.New("user active tunnel quota exceeded")
 	ErrNodeCapacityFull = errors.New("node tunnel or port capacity exhausted")
@@ -27,10 +28,13 @@ var (
 	ErrInvalidArgument  = errors.New("invalid argument")
 )
 
-// Config tunes lease expiration and per-user quotas.
+// Config tunes lease expiration, dead-node eviction, and per-user quotas.
 type Config struct {
 	LeaseTTL             time.Duration
 	NodeOfflineAfter     time.Duration
+	// NodeEvictAfter deletes long-dead nodes (and their orphan tunnels) from active lists;
+	// set < 0 to disable automatic eviction. Temporarily shut down nodes can re-register later.
+	NodeEvictAfter       time.Duration
 	MaxTunnelsPerUser    int
 	HeartbeatIntervalSec int
 }
@@ -40,6 +44,7 @@ func DefaultConfig() Config {
 	return Config{
 		LeaseTTL:             3 * time.Minute,
 		NodeOfflineAfter:     90 * time.Second,
+		NodeEvictAfter:       10 * time.Minute,
 		MaxTunnelsPerUser:    2,
 		HeartbeatIntervalSec: 30,
 	}
@@ -59,6 +64,9 @@ func New(st store.Store, cfg Config) *Service {
 	}
 	if cfg.NodeOfflineAfter <= 0 {
 		cfg.NodeOfflineAfter = 90 * time.Second
+	}
+	if cfg.NodeEvictAfter == 0 {
+		cfg.NodeEvictAfter = 10 * time.Minute
 	}
 	if cfg.MaxTunnelsPerUser <= 0 {
 		cfg.MaxTunnelsPerUser = 2
@@ -90,7 +98,10 @@ func (s *Service) RegisterNode(req proto.NodeRegisterRequest, now time.Time) (pr
 	}
 	var out proto.NodeRecord
 	err := s.store.Update(func(st *store.State) error {
-		purgeExpiredLocked(st, now)
+		if reason, revoked := st.RevokedNodes[req.NodeID]; revoked {
+			return fmt.Errorf("%w: %s", ErrNodeRevoked, reason)
+		}
+		purgeExpiredLocked(st, now, s.cfg.NodeEvictAfter)
 		rec := proto.NodeRecord{
 			NodeID:         req.NodeID,
 			Name:           req.Name,
@@ -119,6 +130,11 @@ func (s *Service) RegisterNode(req proto.NodeRegisterRequest, now time.Time) (pr
 func (s *Service) HeartbeatNode(nodeID string, req proto.NodeHeartbeatRequest, now time.Time) (proto.NodeRecord, error) {
 	var out proto.NodeRecord
 	err := s.store.Update(func(st *store.State) error {
+		if reason, revoked := st.RevokedNodes[nodeID]; revoked {
+			deleteNodeAndTunnelsLocked(st, nodeID)
+			return fmt.Errorf("%w: %s", ErrNodeRevoked, reason)
+		}
+		purgeExpiredLocked(st, now, s.cfg.NodeEvictAfter)
 		rec, ok := st.Nodes[nodeID]
 		if !ok {
 			return ErrNodeNotFound
@@ -141,7 +157,6 @@ func (s *Service) HeartbeatNode(nodeID string, req proto.NodeHeartbeatRequest, n
 				st.Tunnels[tunID] = tun
 			}
 		}
-		purgeExpiredLocked(st, now)
 		rec.LastSeenAt = nowUTC
 		rec.Online = true
 		st.Nodes[nodeID] = rec
@@ -174,7 +189,7 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, now time.Time)
 
 	var resp proto.AllocateTunnelResponse
 	err := s.store.Update(func(st *store.State) error {
-		purgeExpiredLocked(st, now)
+		purgeExpiredLocked(st, now, s.cfg.NodeEvictAfter)
 
 		node, ok := st.Nodes[req.NodeID]
 		if !ok {
@@ -252,7 +267,7 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, now time.Time)
 func (s *Service) RenewTunnel(tunnelID string, req proto.TunnelHeartbeatRequest, now time.Time) (proto.TunnelHeartbeatResponse, error) {
 	var resp proto.TunnelHeartbeatResponse
 	err := s.store.Update(func(st *store.State) error {
-		purgeExpiredLocked(st, now)
+		purgeExpiredLocked(st, now, s.cfg.NodeEvictAfter)
 		tun, ok := st.Tunnels[tunnelID]
 		if !ok {
 			return ErrTunnelNotFound
@@ -289,21 +304,65 @@ func (s *Service) ReleaseTunnel(tunnelID string) error {
 	})
 }
 
-// SweepExpired removes all expired tunnels and returns how many were removed.
-func (s *Service) SweepExpired(now time.Time) int {
-	removed := 0
-	_ = s.store.Update(func(st *store.State) error {
-		removed = purgeExpiredLocked(st, now)
+// DeleteNode removes a relay node and all tunnels hosted on it (used by graceful shutdown or admin cleanup).
+func (s *Service) DeleteNode(nodeID string) error {
+	return s.store.Update(func(st *store.State) error {
+		if _, ok := st.Nodes[nodeID]; !ok {
+			return ErrNodeNotFound
+		}
+		deleteNodeAndTunnelsLocked(st, nodeID)
 		return nil
 	})
-	return removed
+}
+
+// RevokeNode blocks a decommissioned/expired node ID from registering again and immediately deletes it if present.
+func (s *Service) RevokeNode(nodeID, reason string) error {
+	if nodeID == "" {
+		return fmt.Errorf("%w: node_id is required", ErrInvalidArgument)
+	}
+	if reason == "" {
+		reason = "revoked by administrator"
+	}
+	return s.store.Update(func(st *store.State) error {
+		if st.RevokedNodes == nil {
+			st.RevokedNodes = make(map[string]string)
+		}
+		st.RevokedNodes[nodeID] = reason
+		deleteNodeAndTunnelsLocked(st, nodeID)
+		return nil
+	})
+}
+
+// UnrevokeNode removes nodeID from the revocation list so it can register again.
+func (s *Service) UnrevokeNode(nodeID string) error {
+	return s.store.Update(func(st *store.State) error {
+		delete(st.RevokedNodes, nodeID)
+		return nil
+	})
+}
+
+// SweepExpired removes expired tunnel leases and long-offline nodes (along with their orphan tunnels).
+func (s *Service) SweepExpired(now time.Time) (int, int) {
+	tunnelsRemoved := 0
+	nodesEvicted := 0
+	_ = s.store.Update(func(st *store.State) error {
+		tunnelsRemoved, nodesEvicted = purgeExpiredLocked(st, now, s.cfg.NodeEvictAfter)
+		return nil
+	})
+	return tunnelsRemoved, nodesEvicted
 }
 
 // GetNodeSnapshot returns the node record and all currently active tunnels assigned to it.
 func (s *Service) GetNodeSnapshot(nodeID string, now time.Time) (proto.NodeSnapshotResponse, error) {
 	st := s.store.Snapshot()
+	if reason, revoked := st.RevokedNodes[nodeID]; revoked {
+		return proto.NodeSnapshotResponse{}, fmt.Errorf("%w: %s", ErrNodeRevoked, reason)
+	}
 	node, ok := st.Nodes[nodeID]
 	if !ok {
+		return proto.NodeSnapshotResponse{}, ErrNodeNotFound
+	}
+	if s.cfg.NodeEvictAfter > 0 && now.Sub(node.LastSeenAt) > s.cfg.NodeEvictAfter {
 		return proto.NodeSnapshotResponse{}, ErrNodeNotFound
 	}
 	node.Online = now.Sub(node.LastSeenAt) <= s.cfg.NodeOfflineAfter
@@ -324,7 +383,7 @@ func (s *Service) GetNodeSnapshot(nodeID string, now time.Time) (proto.NodeSnaps
 	}, nil
 }
 
-// ListNodes returns public metadata and live tunnel counts for all registered nodes.
+// ListNodes returns public metadata and live tunnel counts for non-evicted registered nodes.
 func (s *Service) ListNodes(now time.Time) []proto.NodePublicView {
 	st := s.store.Snapshot()
 	activeByNode := make(map[string]int, len(st.Nodes))
@@ -335,6 +394,17 @@ func (s *Service) ListNodes(now time.Time) []proto.NodePublicView {
 	}
 	out := make([]proto.NodePublicView, 0, len(st.Nodes))
 	for _, node := range st.Nodes {
+		if _, revoked := st.RevokedNodes[node.NodeID]; revoked {
+			continue
+		}
+		if s.cfg.NodeEvictAfter > 0 && now.Sub(node.LastSeenAt) > s.cfg.NodeEvictAfter {
+			continue
+		}
+		online := now.Sub(node.LastSeenAt) <= s.cfg.NodeOfflineAfter
+		active := 0
+		if online {
+			active = activeByNode[node.NodeID]
+		}
 		out = append(out, proto.NodePublicView{
 			NodeID:         node.NodeID,
 			Name:           node.Name,
@@ -344,8 +414,8 @@ func (s *Service) ListNodes(now time.Time) []proto.NodePublicView {
 			PortRangeEnd:   node.PortRangeEnd,
 			MaxTunnels:     node.MaxTunnels,
 			ProbeURL:       node.ProbeURL,
-			ActiveTunnels:  activeByNode[node.NodeID],
-			Online:         now.Sub(node.LastSeenAt) <= s.cfg.NodeOfflineAfter,
+			ActiveTunnels:  active,
+			Online:         online,
 			LastSeenAt:     node.LastSeenAt,
 		})
 	}
@@ -353,12 +423,17 @@ func (s *Service) ListNodes(now time.Time) []proto.NodePublicView {
 	return out
 }
 
-// ListTunnels filters active tunnels by optional nodeID and userID.
+// ListTunnels filters active tunnels hosted on currently online nodes by optional nodeID and userID.
 func (s *Service) ListTunnels(nodeID, userID string, now time.Time) []proto.TunnelLease {
 	st := s.store.Snapshot()
 	out := make([]proto.TunnelLease, 0)
 	for _, tun := range st.Tunnels {
 		if tun.Status != proto.TunnelStatusActive || !tun.ExpiresAt.After(now) {
+			continue
+		}
+		node, nodeExists := st.Nodes[tun.NodeID]
+		if !nodeExists || now.Sub(node.LastSeenAt) > s.cfg.NodeOfflineAfter {
+			// Immediately hide orphan tunnels once their relay node goes offline.
 			continue
 		}
 		if nodeID != "" && tun.NodeID != nodeID {
@@ -373,15 +448,37 @@ func (s *Service) ListTunnels(nodeID, userID string, now time.Time) []proto.Tunn
 	return out
 }
 
-func purgeExpiredLocked(st *store.State, now time.Time) int {
-	removed := 0
+func purgeExpiredLocked(st *store.State, now time.Time, nodeEvictAfter time.Duration) (int, int) {
+	tunnelsRemoved := 0
 	for id, tun := range st.Tunnels {
 		if !tun.ExpiresAt.After(now) {
 			delete(st.Tunnels, id)
-			removed++
+			tunnelsRemoved++
 		}
 	}
-	return removed
+
+	nodesEvicted := 0
+	if nodeEvictAfter > 0 {
+		for nodeID, node := range st.Nodes {
+			if now.Sub(node.LastSeenAt) > nodeEvictAfter {
+				tunnelsRemoved += deleteNodeAndTunnelsLocked(st, nodeID)
+				nodesEvicted++
+			}
+		}
+	}
+	return tunnelsRemoved, nodesEvicted
+}
+
+func deleteNodeAndTunnelsLocked(st *store.State, nodeID string) int {
+	delete(st.Nodes, nodeID)
+	removedTunnels := 0
+	for id, tun := range st.Tunnels {
+		if tun.NodeID == nodeID {
+			delete(st.Tunnels, id)
+			removedTunnels++
+		}
+	}
+	return removedTunnels
 }
 
 func countActiveTunnelsLocked(st *store.State, nodeID string) int {

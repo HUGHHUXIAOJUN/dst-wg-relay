@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -43,16 +44,18 @@ type Config struct {
 
 // Agent runs the control loop for one relay server.
 type Agent struct {
-	cfg         Config
-	wgMgr       wg.Manager
-	nftMgr      nft.Manager
-	qosMgr      qos.Manager
-	prober      probe.HostProber
-	client      *http.Client
-	games       map[string]gamespec.Spec
-	lastReg     bool
-	lastProbeAt time.Time
-	latencies   map[string]int
+	cfg            Config
+	wgMgr          wg.Manager
+	nftMgr         nft.Manager
+	qosMgr         qos.Manager
+	prober         probe.HostProber
+	client         *http.Client
+	games          map[string]gamespec.Spec
+	lastReg        bool
+	regFailures    int
+	nextRegAttempt time.Time
+	lastProbeAt    time.Time
+	latencies      map[string]int
 }
 
 // New constructs a relay Agent wired to wg, nft, qos, and latency probe backends.
@@ -120,15 +123,23 @@ func (a *Agent) Run(ctx context.Context) error {
 		}()
 	}
 
-	if err := a.registerWithRetry(ctx); err != nil && ctx.Err() != nil {
-		return nil
+	if err := a.registerWithRetry(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
 	}
+	defer a.deregisterOnShutdown()
 
 	ticker := time.NewTicker(a.cfg.SyncInterval)
 	defer ticker.Stop()
 
 	for {
 		if err := a.ReconcileOnce(ctx); err != nil && ctx.Err() == nil {
+			if isFatalAuthError(err) {
+				a.cfg.Logger.Error("node token unauthorized or node revoked; stopping relay-agent to avoid register spam", "err", err)
+				return err
+			}
 			a.cfg.Logger.Warn("relay reconcile cycle failed", "err", err)
 		}
 		select {
@@ -142,8 +153,18 @@ func (a *Agent) Run(ctx context.Context) error {
 // ReconcileOnce sends node heartbeat, pulls active tunnels snapshot, and reconciles local data plane.
 func (a *Agent) ReconcileOnce(ctx context.Context) error {
 	if !a.lastReg {
+		now := time.Now()
+		if !a.nextRegAttempt.IsZero() && now.Before(a.nextRegAttempt) {
+			return nil
+		}
 		if err := a.registerNode(ctx); err != nil {
-			return err
+			a.regFailures++
+			backoff := retryBackoff(a.regFailures)
+			a.nextRegAttempt = now.Add(backoff)
+			if isFatalAuthError(err) {
+				return err
+			}
+			return fmt.Errorf("%w (next retry in %s)", err, backoff)
 		}
 	}
 
@@ -232,16 +253,21 @@ func detectStaleTunnels(tunnels []proto.TunnelLease, stats map[string]wg.PeerSta
 }
 
 func (a *Agent) registerWithRetry(ctx context.Context) error {
-	for {
+	for attempt := 0; ; attempt++ {
 		if err := a.registerNode(ctx); err == nil {
 			return nil
 		} else {
-			a.cfg.Logger.Warn("failed to register node, retrying...", "err", err)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(3 * time.Second):
+			if isFatalAuthError(err) {
+				a.cfg.Logger.Error("registration rejected permanently by control plane", "err", err)
+				return err
+			}
+			backoff := retryBackoff(attempt + 1)
+			a.cfg.Logger.Warn("failed to register node, backing off", "retry_in", backoff.String(), "err", err)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(backoff):
+			}
 		}
 	}
 }
@@ -251,8 +277,56 @@ func (a *Agent) registerNode(ctx context.Context) error {
 		return err
 	}
 	a.lastReg = true
+	a.regFailures = 0
+	a.nextRegAttempt = time.Time{}
 	a.cfg.Logger.Info("registered node with control plane", "node_id", a.cfg.Node.NodeID)
 	return nil
+}
+
+func (a *Agent) deregisterOnShutdown() {
+	if !a.lastReg {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	path := fmt.Sprintf("/api/v1/nodes/%s", a.cfg.Node.NodeID)
+	if err := a.doJSON(ctx, http.MethodDelete, path, nil, nil); err != nil {
+		a.cfg.Logger.Warn("graceful node deregister failed", "node_id", a.cfg.Node.NodeID, "err", err)
+		return
+	}
+	a.lastReg = false
+	a.cfg.Logger.Info("gracefully deregistered node from control plane", "node_id", a.cfg.Node.NodeID)
+}
+
+func retryBackoff(attempt int) time.Duration {
+	if attempt <= 1 {
+		return 3 * time.Second
+	}
+	shift := min(attempt-1, 5)
+	d := (3 * time.Second) << shift
+	if d > 60*time.Second {
+		return 60 * time.Second
+	}
+	return d
+}
+
+type apiError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	Body       string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("control plane %s %s -> %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
+}
+
+func isFatalAuthError(err error) bool {
+	var ae *apiError
+	if errors.As(err, &ae) {
+		return ae.StatusCode == http.StatusUnauthorized || ae.StatusCode == http.StatusForbidden
+	}
+	return false
 }
 
 func (a *Agent) measureTunnelLatencies(ctx context.Context, tunnels []proto.TunnelLease, staleIDs []string, now time.Time) map[string]int {
@@ -342,7 +416,12 @@ func (a *Agent) doJSON(ctx context.Context, method, path string, reqBody any, re
 		if resp.StatusCode == http.StatusNotFound {
 			a.lastReg = false
 		}
-		return fmt.Errorf("control plane %s %s -> %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(rawErr)))
+		return &apiError{
+			Method:     method,
+			Path:       path,
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(rawErr)),
+		}
 	}
 	if respBody != nil {
 		return json.NewDecoder(resp.Body).Decode(respBody)

@@ -165,3 +165,86 @@ func TestLeaseExpirationAndQuota(t *testing.T) {
 		t.Fatalf("expected allocation to succeed after old leases expired: %v", err)
 	}
 }
+
+func TestNodeEvictionOrphanCleanupAndRevoke(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	st, err := store.NewJSONStore("")
+	if err != nil {
+		t.Fatalf("NewJSONStore: %v", err)
+	}
+	svc := New(st, Config{
+		LeaseTTL:          20 * time.Minute,
+		NodeOfflineAfter:  1 * time.Minute,
+		NodeEvictAfter:    5 * time.Minute,
+		MaxTunnelsPerUser: 2,
+	})
+
+	nodeKP, _ := wgkey.GenerateKeyPair()
+	nodeReq := proto.NodeRegisterRequest{
+		NodeID:         "temp-01",
+		Name:           "Temp Volunteer Node",
+		Region:         "SH",
+		PublicIP:       "203.0.113.20",
+		WGPort:         51820,
+		WGPublicKey:    nodeKP.PublicKey,
+		TunnelCIDR:     "10.66.0.0/24",
+		PortRangeStart: 20000,
+		PortRangeEnd:   20010,
+		MaxTunnels:     5,
+	}
+	if _, err := svc.RegisterNode(nodeReq, now); err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	c1, _ := wgkey.GenerateKeyPair()
+	if _, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID:          "alice",
+		NodeID:          "temp-01",
+		GameID:          "dst",
+		ShardCount:      2,
+		ClientPublicKey: c1.PublicKey,
+	}, now); err != nil {
+		t.Fatalf("AllocateTunnel: %v", err)
+	}
+
+	// After 2m (> NodeOfflineAfter=1m, < NodeEvictAfter=5m): node stays visible as offline,
+	// while orphan tunnels are immediately hidden from ListTunnels.
+	tOffline := now.Add(2 * time.Minute)
+	if visible := svc.ListTunnels("", "", tOffline); len(visible) != 0 {
+		t.Fatalf("expected orphan tunnels hidden when node offline, got %d", len(visible))
+	}
+	if nodes := svc.ListNodes(tOffline); len(nodes) != 1 || nodes[0].Online {
+		t.Fatalf("expected 1 offline node at +2m, got %+v", nodes)
+	}
+
+	// After 6m (> NodeEvictAfter=5m): SweepExpired evicts dead node AND its orphan tunnel.
+	tEvict := now.Add(6 * time.Minute)
+	sweptTunnels, evictedNodes := svc.SweepExpired(tEvict)
+	if evictedNodes != 1 || sweptTunnels != 1 {
+		t.Fatalf("expected 1 evicted node and 1 orphan tunnel, got tunnels=%d nodes=%d", sweptTunnels, evictedNodes)
+	}
+	if nodes := svc.ListNodes(tEvict); len(nodes) != 0 {
+		t.Fatalf("expected 0 nodes after eviction, got %+v", nodes)
+	}
+
+	// Maintenance recovery: un-revoked node can cleanly re-register hours later.
+	tRecover := now.Add(2 * time.Hour)
+	if _, err := svc.RegisterNode(nodeReq, tRecover); err != nil {
+		t.Fatalf("expected maintenance re-register to succeed: %v", err)
+	}
+
+	// Decommissioned / expired node revoked by admin: immediately deleted & blocked from re-registering.
+	if err := svc.RevokeNode("temp-01", "server expired"); err != nil {
+		t.Fatalf("RevokeNode: %v", err)
+	}
+	if _, err := svc.RegisterNode(nodeReq, tRecover.Add(time.Minute)); !errors.Is(err, ErrNodeRevoked) {
+		t.Fatalf("expected ErrNodeRevoked after revocation, got %v", err)
+	}
+
+	if err := svc.UnrevokeNode("temp-01"); err != nil {
+		t.Fatalf("UnrevokeNode: %v", err)
+	}
+	if _, err := svc.RegisterNode(nodeReq, tRecover.Add(2*time.Minute)); err != nil {
+		t.Fatalf("expected re-register after unrevoke to succeed: %v", err)
+	}
+}

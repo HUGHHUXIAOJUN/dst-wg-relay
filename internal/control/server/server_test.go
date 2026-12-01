@@ -156,4 +156,28 @@ func TestControlPlaneEndToEndHTTP(t *testing.T) {
 	if len(nodesList.Nodes) != 1 || nodesList.Nodes[0].ProbeURL != "https://hk-1.example.com/ping" {
 		t.Fatalf("expected ProbeURL preserved, got %+v", nodesList.Nodes)
 	}
+
+	// Revoke node -> deletes node + returns 403 Forbidden if expired agent tries to register again
+	revReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/nodes/hk-1/revoke", bytes.NewReader([]byte(`{"reason":"expired"}`)))
+	revReq.Header.Set("Authorization", "Bearer secret-token")
+	revHTTP, err := http.DefaultClient.Do(revReq)
+	if err != nil {
+		t.Fatalf("revoke node: %v", err)
+	}
+	_ = revHTTP.Body.Close()
+	if revHTTP.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on revoke, got %d", revHTTP.StatusCode)
+	}
+
+	reRegReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/nodes/register", bytes.NewReader(regBody))
+	reRegReq.Header.Set("Content-Type", "application/json")
+	reRegReq.Header.Set("Authorization", "Bearer secret-token")
+	reRegHTTP, err := http.DefaultClient.Do(reRegReq)
+	if err != nil {
+		t.Fatalf("re-register revoked node: %v", err)
+	}
+	_ = reRegHTTP.Body.Close()
+	if reRegHTTP.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for revoked node, got %d", reRegHTTP.StatusCode)
+	}
 }

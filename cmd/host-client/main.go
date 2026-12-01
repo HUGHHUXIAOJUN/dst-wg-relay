@@ -167,19 +167,35 @@ func runClient(args []string) {
 		for _, ch := range changes {
 			logger.Info("aligned DST shard port", "shard", ch.ShardName, "old_port", ch.OldPort, "new_port", ch.NewPort)
 		}
-		if *restoreOnExit {
-			defer func() {
-				if err := dst.RestoreShardPorts(*targetCluster); err != nil {
-					logger.Warn("failed to restore DST server.ini ports", "err", err)
-				} else {
-					logger.Info("restored original DST shard ports", "cluster", targetCluster.Name)
-				}
-			}()
-		}
+	}
+	if err := runSessionWithCleanup(ctx, cancel, sess, *stateDir, clientID, targetCluster, *restoreOnExit, logger); err != nil {
+		logger.Error("tunnel session exited with error", "err", err)
+		os.Exit(1)
+	}
+}
+
+func runSessionWithCleanup(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	sess *tunnel.Session,
+	stateDir string,
+	clientID identity.ClientIdentity,
+	targetCluster *dst.Cluster,
+	restoreOnExit bool,
+	logger *slog.Logger,
+) error {
+	if targetCluster != nil && restoreOnExit {
+		defer func() {
+			if err := dst.RestoreShardPorts(*targetCluster); err != nil {
+				logger.Warn("failed to restore DST server.ini ports", "err", err)
+			} else {
+				logger.Info("restored original DST shard ports", "cluster", targetCluster.Name)
+			}
+		}()
 	}
 
 	localTok, _ := identity.RandomHex("loc_", 8)
-	if err := svcctl.StartLocalControlServer(ctx, *stateDir, clientAppName, localTok, func() any {
+	if err := svcctl.StartLocalControlServer(ctx, stateDir, clientAppName, localTok, func() any {
 		return map[string]any{
 			"running":           true,
 			"autostart_enabled": svcctl.IsAutostartEnabled(svcctl.ClientServiceName),
@@ -193,11 +209,11 @@ func runClient(args []string) {
 	if err := sess.Run(ctx); err != nil {
 		if errors.Is(err, tunnel.ErrLeaseEvicted) {
 			logger.Warn("stopped because relay node was released or tunnel was closed remotely")
-			return
+			return nil
 		}
-		logger.Error("tunnel session exited with error", "err", err)
-		os.Exit(1)
+		return err
 	}
+	return nil
 }
 
 func handleStatusCmd(args []string) {

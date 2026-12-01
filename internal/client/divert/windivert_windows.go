@@ -235,11 +235,7 @@ func startPlatformSplitter(ctx context.Context, opts SplitterOptions, sink Packe
 		}
 	}
 
-	netFilter := "outbound and ip and !loopback and (tcp or udp)"
-	if opts.NodePublicIP.Is4() && opts.NodeWGPort > 0 {
-		netFilter = fmt.Sprintf("outbound and ip and !loopback and (tcp or udp) and !(ip.DstAddr == %s and udp.DstPort == %d)",
-			opts.NodePublicIP.String(), opts.NodeWGPort)
-	}
+	netFilter := buildNetworkFilter(opts.NodePublicIP, opts.NodeWGPort)
 
 	flowHandle, err := api.open("ip and (tcp or udp)", wdLayerFlow, 100, wdFlagSniff|wdFlagRecvOnly)
 	if err != nil {
@@ -502,6 +498,14 @@ func parseWinDivertIPv4(raw []byte) (netip.Addr, bool) {
 		return netip.AddrFrom4([4]byte{byte(w0 >> 24), byte(w0 >> 16), byte(w0 >> 8), byte(w0)}), true
 	}
 	return netip.Addr{}, false
+}
+
+func buildNetworkFilter(nodeIP netip.Addr, nodeWGPort uint16) string {
+	if nodeIP.Is4() && nodeWGPort > 0 {
+		return fmt.Sprintf("outbound and ip and not loopback and (tcp or (udp and (ip.DstAddr != %s or udp.DstPort != %d)))",
+			nodeIP.String(), nodeWGPort)
+	}
+	return "outbound and ip and not loopback and (tcp or udp)"
 }
 
 func detectOutboundRoute(remoteIP netip.Addr, remotePort uint16) (netip.Addr, uint32) {

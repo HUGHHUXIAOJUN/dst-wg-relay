@@ -1,9 +1,10 @@
-// Package allocator manages relay node registration, contiguous port-block allocation,
-// WireGuard tunnel IP allocation, and lease expiration.
+// Package allocator manages relay node registration, visibility/ownership permissions,
+// contiguous port-block allocation, WireGuard tunnel IP allocation, and lease expiration.
 package allocator
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"time"
 
+	"dst-wg-relay/internal/control/auth"
 	"dst-wg-relay/internal/control/store"
 	"dst-wg-relay/internal/pkg/gamespec"
 	"dst-wg-relay/internal/pkg/proto"
@@ -21,21 +23,34 @@ var (
 	ErrNodeNotFound     = errors.New("node not found")
 	ErrNodeOffline      = errors.New("node is offline")
 	ErrNodeRevoked      = errors.New("node is revoked")
+	ErrInstanceReleased = errors.New("node instance was explicitly released")
+	ErrForbidden        = errors.New("forbidden")
+	ErrUnauthorized     = errors.New("unauthorized")
 	ErrTunnelNotFound   = errors.New("tunnel not found")
-	ErrQuotaExceeded    = errors.New("user active tunnel quota exceeded")
+	ErrQuotaExceeded    = errors.New("active tunnel quota exceeded")
 	ErrNodeCapacityFull = errors.New("node tunnel or port capacity exhausted")
 	ErrUnsupportedGame  = errors.New("unsupported game_id")
 	ErrInvalidArgument  = errors.New("invalid argument")
 )
 
-// Config tunes lease expiration, dead-node eviction, and per-user quotas.
+const releasedInstanceRetention = 24 * time.Hour
+
+// NodeCreds authenticates relay-agent requests using either a user/admin actor or the node's own token.
+type NodeCreds struct {
+	Actor      auth.Actor
+	NodeToken  string
+	InstanceID string
+}
+
+// Config tunes lease expiration, dead-node eviction, and per-user/per-IP quotas.
 type Config struct {
-	LeaseTTL             time.Duration
-	NodeOfflineAfter     time.Duration
+	LeaseTTL         time.Duration
+	NodeOfflineAfter time.Duration
 	// NodeEvictAfter deletes long-dead nodes (and their orphan tunnels) from active lists;
-	// set < 0 to disable automatic eviction. Temporarily shut down nodes can re-register later.
+	// set < 0 to disable automatic eviction. Auto-evicted nodes can re-register when back online.
 	NodeEvictAfter       time.Duration
 	MaxTunnelsPerUser    int
+	MaxTunnelsPerIP      int
 	HeartbeatIntervalSec int
 }
 
@@ -46,6 +61,7 @@ func DefaultConfig() Config {
 		NodeOfflineAfter:     90 * time.Second,
 		NodeEvictAfter:       10 * time.Minute,
 		MaxTunnelsPerUser:    2,
+		MaxTunnelsPerIP:      2,
 		HeartbeatIntervalSec: 30,
 	}
 }
@@ -71,6 +87,9 @@ func New(st store.Store, cfg Config) *Service {
 	if cfg.MaxTunnelsPerUser <= 0 {
 		cfg.MaxTunnelsPerUser = 2
 	}
+	if cfg.MaxTunnelsPerIP <= 0 {
+		cfg.MaxTunnelsPerIP = 2
+	}
 	if cfg.HeartbeatIntervalSec <= 0 {
 		cfg.HeartbeatIntervalSec = 30
 	}
@@ -91,19 +110,61 @@ func (s *Service) Games() []gamespec.Spec {
 	return out
 }
 
-// RegisterNode creates or refreshes a relay node registration.
-func (s *Service) RegisterNode(req proto.NodeRegisterRequest, now time.Time) (proto.NodeRecord, error) {
+// RegisterNode creates or refreshes a relay node registration under actor/node credentials.
+func (s *Service) RegisterNode(req proto.NodeRegisterRequest, creds NodeCreds, now time.Time) (proto.NodeRecord, error) {
 	if err := req.Validate(); err != nil {
 		return proto.NodeRecord{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
+	instID := req.InstanceID
+	if instID == "" {
+		instID = creds.InstanceID
+	}
+
 	var out proto.NodeRecord
 	err := s.store.Update(func(st *store.State) error {
+		if instID != "" {
+			if _, released := st.ReleasedInstances[instID]; released {
+				return ErrInstanceReleased
+			}
+		}
 		if reason, revoked := st.RevokedNodes[req.NodeID]; revoked {
 			return fmt.Errorf("%w: %s", ErrNodeRevoked, reason)
 		}
 		purgeExpiredLocked(st, now, s.cfg.NodeEvictAfter)
+
+		existing, exists := st.Nodes[req.NodeID]
+		ownerUsername := existing.OwnerUsername
+		nodeTok := existing.NodeToken
+
+		if exists {
+			if !canOperateNode(existing, creds) {
+				if !creds.Actor.Authenticated && creds.NodeToken == "" {
+					return ErrUnauthorized
+				}
+				return ErrForbidden
+			}
+			// Preserve original owner unless admin explicitly takes over when owner was empty.
+			if ownerUsername == "" && creds.Actor.Authenticated {
+				ownerUsername = creds.Actor.Username
+			}
+		} else {
+			// New node registration requires either admin/enroll/user authentication.
+			if !creds.Actor.Authenticated {
+				return ErrUnauthorized
+			}
+			ownerUsername = creds.Actor.Username
+			nodeTok = req.NodeToken
+			if nodeTok == "" {
+				nodeTok = creds.NodeToken
+			}
+		}
+		if req.NodeToken != "" && nodeTok == "" {
+			nodeTok = req.NodeToken
+		}
+
 		rec := proto.NodeRecord{
 			NodeID:         req.NodeID,
+			InstanceID:     instID,
 			Name:           req.Name,
 			Region:         req.Region,
 			PublicIP:       req.PublicIP,
@@ -113,12 +174,17 @@ func (s *Service) RegisterNode(req proto.NodeRegisterRequest, now time.Time) (pr
 			PortRangeStart: req.PortRangeStart,
 			PortRangeEnd:   req.PortRangeEnd,
 			MaxTunnels:     req.MaxTunnels,
+			RateLimitMbps:  req.RateLimitMbps,
+			IsPrivate:      req.IsPrivate,
+			OwnerUsername:  ownerUsername,
+			NodeToken:      nodeTok,
 			ProbeURL:       req.ProbeURL,
 			Online:         true,
 			LastSeenAt:     now.UTC(),
 		}
 		st.Nodes[req.NodeID] = rec
 		rec.ActiveTunnels = countActiveTunnelsLocked(st, req.NodeID)
+		rec.NodeToken = ""
 		out = rec
 		return nil
 	})
@@ -127,9 +193,19 @@ func (s *Service) RegisterNode(req proto.NodeRegisterRequest, now time.Time) (pr
 
 // HeartbeatNode marks a relay node alive, updates measured relay->host tunnel RTTs,
 // and drops any stale tunnels reported by the relay.
-func (s *Service) HeartbeatNode(nodeID string, req proto.NodeHeartbeatRequest, now time.Time) (proto.NodeRecord, error) {
+func (s *Service) HeartbeatNode(nodeID string, req proto.NodeHeartbeatRequest, creds NodeCreds, now time.Time) (proto.NodeRecord, error) {
+	instID := req.InstanceID
+	if instID == "" {
+		instID = creds.InstanceID
+	}
+
 	var out proto.NodeRecord
 	err := s.store.Update(func(st *store.State) error {
+		if instID != "" {
+			if _, released := st.ReleasedInstances[instID]; released {
+				return ErrInstanceReleased
+			}
+		}
 		if reason, revoked := st.RevokedNodes[nodeID]; revoked {
 			deleteNodeAndTunnelsLocked(st, nodeID)
 			return fmt.Errorf("%w: %s", ErrNodeRevoked, reason)
@@ -139,6 +215,16 @@ func (s *Service) HeartbeatNode(nodeID string, req proto.NodeHeartbeatRequest, n
 		if !ok {
 			return ErrNodeNotFound
 		}
+		if !canOperateNode(rec, creds) {
+			if !creds.Actor.Authenticated && creds.NodeToken == "" {
+				return ErrUnauthorized
+			}
+			return ErrForbidden
+		}
+		if rec.InstanceID != "" && instID != "" && rec.InstanceID != instID {
+			return ErrInstanceReleased
+		}
+
 		for _, tunID := range req.StaleTunnelIDs {
 			if tun, exists := st.Tunnels[tunID]; exists && tun.NodeID == nodeID {
 				delete(st.Tunnels, tunID)
@@ -161,14 +247,16 @@ func (s *Service) HeartbeatNode(nodeID string, req proto.NodeHeartbeatRequest, n
 		rec.Online = true
 		st.Nodes[nodeID] = rec
 		rec.ActiveTunnels = countActiveTunnelsLocked(st, nodeID)
+		rec.NodeToken = ""
 		out = rec
 		return nil
 	})
 	return out, err
 }
 
-// AllocateTunnel reserves a client WG IP and a contiguous block of relay ports.
-func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, now time.Time) (proto.AllocateTunnelResponse, error) {
+// AllocateTunnel reserves (or idempotently renews via SessionKey+ClientPublicKey) a client WG IP
+// and contiguous relay ports, enforcing private-node access and per-IP/per-user quotas.
+func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Actor, clientIP string, now time.Time) (proto.AllocateTunnelResponse, error) {
 	if req.UserID == "" {
 		return proto.AllocateTunnelResponse{}, fmt.Errorf("%w: user_id is required", ErrInvalidArgument)
 	}
@@ -186,6 +274,10 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, now time.Time)
 	if err := wgkey.ValidatePublicKey(req.ClientPublicKey); err != nil {
 		return proto.AllocateTunnelResponse{}, fmt.Errorf("%w: invalid client_public_key: %v", ErrInvalidArgument, err)
 	}
+	sessionKey := req.SessionKey
+	if sessionKey == "" {
+		sessionKey = "default:" + spec.ID
+	}
 
 	var resp proto.AllocateTunnelResponse
 	err := s.store.Update(func(st *store.State) error {
@@ -198,8 +290,40 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, now time.Time)
 		if now.Sub(node.LastSeenAt) > s.cfg.NodeOfflineAfter {
 			return ErrNodeOffline
 		}
+		if node.IsPrivate && !canAccessPrivateNode(node, actor) {
+			return ErrForbidden
+		}
+
+		nowUTC := now.UTC()
+
+		// 3.2 Idempotent reconnect: reuse existing active lease matching same public key + session key.
+		for id, existing := range st.Tunnels {
+			if existing.Status != proto.TunnelStatusActive || existing.NodeID != node.NodeID {
+				continue
+			}
+			if existing.ClientPublicKey == req.ClientPublicKey && existing.SessionKey == sessionKey {
+				if len(existing.Ports) == shards {
+					existing.LastHeartbeatAt = nowUTC
+					existing.ExpiresAt = nowUTC.Add(s.cfg.LeaseTTL)
+					if clientIP != "" {
+						existing.SourceIP = clientIP
+					}
+					st.Tunnels[id] = existing
+					resp = proto.AllocateTunnelResponse{
+						Tunnel:               sanitizeTunnelPublic(existing),
+						ControlToken:         existing.ControlToken,
+						HeartbeatIntervalSec: s.cfg.HeartbeatIntervalSec,
+					}
+					return nil
+				}
+				// Shard count changed for the same session -> replace cleanly.
+				delete(st.Tunnels, id)
+				break
+			}
+		}
 
 		userCount := 0
+		ipCount := 0
 		activeOnNode := 0
 		for _, tun := range st.Tunnels {
 			if tun.Status != proto.TunnelStatusActive {
@@ -208,6 +332,9 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, now time.Time)
 			if tun.UserID == req.UserID {
 				userCount++
 			}
+			if clientIP != "" && tun.SourceIP == clientIP {
+				ipCount++
+			}
 			if tun.NodeID == node.NodeID {
 				activeOnNode++
 			}
@@ -215,11 +342,14 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, now time.Time)
 		if userCount >= s.cfg.MaxTunnelsPerUser {
 			return ErrQuotaExceeded
 		}
+		if clientIP != "" && ipCount >= s.cfg.MaxTunnelsPerIP {
+			return ErrQuotaExceeded
+		}
 		if activeOnNode >= node.MaxTunnels {
 			return ErrNodeCapacityFull
 		}
 
-		serverIP, clientIP, err := allocateTunnelIP(node.TunnelCIDR, st.Tunnels, node.NodeID)
+		serverIP, assignedWGIP, err := allocateTunnelIP(node.TunnelCIDR, st.Tunnels, node.NodeID)
 		if err != nil {
 			return err
 		}
@@ -228,18 +358,24 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, now time.Time)
 			return err
 		}
 
-		tunID, err := newTunnelID()
+		tunID, err := newPrefixedID("tun_")
 		if err != nil {
 			return err
 		}
-		nowUTC := now.UTC()
+		ctrlTok, err := newPrefixedID("ctk_")
+		if err != nil {
+			return err
+		}
 		lease := proto.TunnelLease{
 			ID:              tunID,
 			UserID:          req.UserID,
 			NodeID:          node.NodeID,
 			GameID:          spec.ID,
+			SessionKey:      sessionKey,
+			SourceIP:        clientIP,
+			ControlToken:    ctrlTok,
 			ClientPublicKey: req.ClientPublicKey,
-			ClientWGIP:      clientIP.String(),
+			ClientWGIP:      assignedWGIP.String(),
 			ServerWGIP:      serverIP.String(),
 			TunnelCIDR:      node.TunnelCIDR,
 			Ports:           ports,
@@ -254,7 +390,8 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, now time.Time)
 		}
 		st.Tunnels[tunID] = lease
 		resp = proto.AllocateTunnelResponse{
-			Tunnel:               lease,
+			Tunnel:               sanitizeTunnelPublic(lease),
+			ControlToken:         ctrlTok,
 			HeartbeatIntervalSec: s.cfg.HeartbeatIntervalSec,
 		}
 		return nil
@@ -262,8 +399,7 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, now time.Time)
 	return resp, err
 }
 
-// RenewTunnel extends an active tunnel lease and optionally records host-reported tunnel RTT
-// if no recent relay-side latency sample exists yet.
+// RenewTunnel extends an active tunnel lease and optionally records host-reported tunnel RTT.
 func (s *Service) RenewTunnel(tunnelID string, req proto.TunnelHeartbeatRequest, now time.Time) (proto.TunnelHeartbeatResponse, error) {
 	var resp proto.TunnelHeartbeatResponse
 	err := s.store.Update(func(st *store.State) error {
@@ -293,29 +429,56 @@ func (s *Service) RenewTunnel(tunnelID string, req proto.TunnelHeartbeatRequest,
 	return resp, err
 }
 
-// ReleaseTunnel immediately deletes an active tunnel and returns its resources to the pool.
-func (s *Service) ReleaseTunnel(tunnelID string) error {
+// ReleaseTunnel deletes an active tunnel if called by admin, the node owner, or the owning client secret.
+func (s *Service) ReleaseTunnel(tunnelID string, actor auth.Actor, clientControlToken string) error {
 	return s.store.Update(func(st *store.State) error {
-		if _, ok := st.Tunnels[tunnelID]; !ok {
+		tun, ok := st.Tunnels[tunnelID]
+		if !ok {
 			return ErrTunnelNotFound
+		}
+		node, hasNode := st.Nodes[tun.NodeID]
+		isNodeOwner := hasNode && actor.Authenticated && node.OwnerUsername != "" && node.OwnerUsername == actor.Username
+		hasClientSecret := clientControlToken != "" && tun.ControlToken != "" && subtleEqual(clientControlToken, tun.ControlToken)
+		if !actor.IsAdmin && !isNodeOwner && !hasClientSecret {
+			if !actor.Authenticated && clientControlToken == "" {
+				return ErrUnauthorized
+			}
+			return ErrForbidden
 		}
 		delete(st.Tunnels, tunnelID)
 		return nil
 	})
 }
 
-// DeleteNode removes a relay node and all tunnels hosted on it (used by graceful shutdown or admin cleanup).
-func (s *Service) DeleteNode(nodeID string) error {
-	return s.store.Update(func(st *store.State) error {
-		if _, ok := st.Nodes[nodeID]; !ok {
+// DeleteNode immediately removes a relay node and kicks all tunnels hosted on it.
+// If explicitRelease is true (e.g. triggered from the portal), the active InstanceID is marked
+// released (410 Gone) so the running relay-agent stops forwarding and disables autostart.
+func (s *Service) DeleteNode(nodeID string, creds NodeCreds, explicitRelease bool, now time.Time) (int, error) {
+	kickedTunnels := 0
+	err := s.store.Update(func(st *store.State) error {
+		existing, ok := st.Nodes[nodeID]
+		if !ok {
 			return ErrNodeNotFound
 		}
-		deleteNodeAndTunnelsLocked(st, nodeID)
+		if !canOperateNode(existing, creds) {
+			if !creds.Actor.Authenticated && creds.NodeToken == "" {
+				return ErrUnauthorized
+			}
+			return ErrForbidden
+		}
+		if explicitRelease && existing.InstanceID != "" {
+			if st.ReleasedInstances == nil {
+				st.ReleasedInstances = make(map[string]time.Time)
+			}
+			st.ReleasedInstances[existing.InstanceID] = now.UTC()
+		}
+		kickedTunnels = deleteNodeAndTunnelsLocked(st, nodeID)
 		return nil
 	})
+	return kickedTunnels, err
 }
 
-// RevokeNode blocks a decommissioned/expired node ID from registering again and immediately deletes it if present.
+// RevokeNode blocks a decommissioned/expired node ID from registering again and immediately deletes it.
 func (s *Service) RevokeNode(nodeID, reason string) error {
 	if nodeID == "" {
 		return fmt.Errorf("%w: node_id is required", ErrInvalidArgument)
@@ -353,8 +516,13 @@ func (s *Service) SweepExpired(now time.Time) (int, int) {
 }
 
 // GetNodeSnapshot returns the node record and all currently active tunnels assigned to it.
-func (s *Service) GetNodeSnapshot(nodeID string, now time.Time) (proto.NodeSnapshotResponse, error) {
+func (s *Service) GetNodeSnapshot(nodeID string, creds NodeCreds, now time.Time) (proto.NodeSnapshotResponse, error) {
 	st := s.store.Snapshot()
+	if creds.InstanceID != "" {
+		if _, released := st.ReleasedInstances[creds.InstanceID]; released {
+			return proto.NodeSnapshotResponse{}, ErrInstanceReleased
+		}
+	}
 	if reason, revoked := st.RevokedNodes[nodeID]; revoked {
 		return proto.NodeSnapshotResponse{}, fmt.Errorf("%w: %s", ErrNodeRevoked, reason)
 	}
@@ -362,15 +530,25 @@ func (s *Service) GetNodeSnapshot(nodeID string, now time.Time) (proto.NodeSnaps
 	if !ok {
 		return proto.NodeSnapshotResponse{}, ErrNodeNotFound
 	}
+	if !canOperateNode(node, creds) {
+		if !creds.Actor.Authenticated && creds.NodeToken == "" {
+			return proto.NodeSnapshotResponse{}, ErrUnauthorized
+		}
+		return proto.NodeSnapshotResponse{}, ErrForbidden
+	}
+	if node.InstanceID != "" && creds.InstanceID != "" && node.InstanceID != creds.InstanceID {
+		return proto.NodeSnapshotResponse{}, ErrInstanceReleased
+	}
 	if s.cfg.NodeEvictAfter > 0 && now.Sub(node.LastSeenAt) > s.cfg.NodeEvictAfter {
 		return proto.NodeSnapshotResponse{}, ErrNodeNotFound
 	}
 	node.Online = now.Sub(node.LastSeenAt) <= s.cfg.NodeOfflineAfter
+	node.NodeToken = ""
 
 	tunnels := make([]proto.TunnelLease, 0)
 	for _, tun := range st.Tunnels {
 		if tun.NodeID == nodeID && tun.Status == proto.TunnelStatusActive && tun.ExpiresAt.After(now) {
-			tunnels = append(tunnels, tun)
+			tunnels = append(tunnels, sanitizeTunnelPublic(tun))
 		}
 	}
 	sort.Slice(tunnels, func(i, j int) bool { return tunnels[i].ID < tunnels[j].ID })
@@ -383,8 +561,8 @@ func (s *Service) GetNodeSnapshot(nodeID string, now time.Time) (proto.NodeSnaps
 	}, nil
 }
 
-// ListNodes returns public metadata and live tunnel counts for non-evicted registered nodes.
-func (s *Service) ListNodes(now time.Time) []proto.NodePublicView {
+// ListNodes returns nodes according to visibility scope ("public", "mine", or default "usable").
+func (s *Service) ListNodes(actor auth.Actor, scope string, now time.Time) []proto.NodePublicView {
 	st := s.store.Snapshot()
 	activeByNode := make(map[string]int, len(st.Nodes))
 	for _, tun := range st.Tunnels {
@@ -400,6 +578,26 @@ func (s *Service) ListNodes(now time.Time) []proto.NodePublicView {
 		if s.cfg.NodeEvictAfter > 0 && now.Sub(node.LastSeenAt) > s.cfg.NodeEvictAfter {
 			continue
 		}
+
+		isMine := actor.Authenticated && node.OwnerUsername != "" && node.OwnerUsername == actor.Username
+		canManage := actor.IsAdmin || isMine
+		switch scope {
+		case "public":
+			if node.IsPrivate {
+				continue
+			}
+		case "mine":
+			if !isMine && !(actor.IsAdmin && actor.Username == "admin") {
+				continue
+			}
+		default:
+			// Default view: unauthenticated sees only public nodes;
+			// logged-in user sees public nodes + their own private nodes; admin sees all.
+			if node.IsPrivate && !canManage {
+				continue
+			}
+		}
+
 		online := now.Sub(node.LastSeenAt) <= s.cfg.NodeOfflineAfter
 		active := 0
 		if online {
@@ -413,6 +611,10 @@ func (s *Service) ListNodes(now time.Time) []proto.NodePublicView {
 			PortRangeStart: node.PortRangeStart,
 			PortRangeEnd:   node.PortRangeEnd,
 			MaxTunnels:     node.MaxTunnels,
+			RateLimitMbps:  node.RateLimitMbps,
+			IsPrivate:      node.IsPrivate,
+			OwnerUsername:  node.OwnerUsername,
+			CanManage:      canManage,
 			ProbeURL:       node.ProbeURL,
 			ActiveTunnels:  active,
 			Online:         online,
@@ -423,8 +625,8 @@ func (s *Service) ListNodes(now time.Time) []proto.NodePublicView {
 	return out
 }
 
-// ListTunnels filters active tunnels hosted on currently online nodes by optional nodeID and userID.
-func (s *Service) ListTunnels(nodeID, userID string, now time.Time) []proto.TunnelLease {
+// ListTunnels filters active tunnels hosted on currently online nodes, hiding private-node rooms from outsiders.
+func (s *Service) ListTunnels(actor auth.Actor, nodeID, userID string, now time.Time) []proto.TunnelLease {
 	st := s.store.Snapshot()
 	out := make([]proto.TunnelLease, 0)
 	for _, tun := range st.Tunnels {
@@ -433,7 +635,9 @@ func (s *Service) ListTunnels(nodeID, userID string, now time.Time) []proto.Tunn
 		}
 		node, nodeExists := st.Nodes[tun.NodeID]
 		if !nodeExists || now.Sub(node.LastSeenAt) > s.cfg.NodeOfflineAfter {
-			// Immediately hide orphan tunnels once their relay node goes offline.
+			continue
+		}
+		if node.IsPrivate && !canAccessPrivateNode(node, actor) {
 			continue
 		}
 		if nodeID != "" && tun.NodeID != nodeID {
@@ -442,10 +646,43 @@ func (s *Service) ListTunnels(nodeID, userID string, now time.Time) []proto.Tunn
 		if userID != "" && tun.UserID != userID {
 			continue
 		}
-		out = append(out, tun)
+		out = append(out, sanitizeTunnelPublic(tun))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out
+}
+
+func canOperateNode(node proto.NodeRecord, creds NodeCreds) bool {
+	if creds.Actor.IsAdmin {
+		return true
+	}
+	if creds.Actor.Authenticated && node.OwnerUsername != "" && creds.Actor.Username == node.OwnerUsername {
+		return true
+	}
+	if creds.NodeToken != "" && node.NodeToken != "" && subtleEqual(creds.NodeToken, node.NodeToken) {
+		return true
+	}
+	return false
+}
+
+func canAccessPrivateNode(node proto.NodeRecord, actor auth.Actor) bool {
+	if actor.IsAdmin {
+		return true
+	}
+	return actor.Authenticated && node.OwnerUsername != "" && actor.Username == node.OwnerUsername
+}
+
+func sanitizeTunnelPublic(t proto.TunnelLease) proto.TunnelLease {
+	t.ControlToken = ""
+	t.SourceIP = ""
+	return t
+}
+
+func subtleEqual(a, b string) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
 func purgeExpiredLocked(st *store.State, now time.Time, nodeEvictAfter time.Duration) (int, int) {
@@ -464,6 +701,12 @@ func purgeExpiredLocked(st *store.State, now time.Time, nodeEvictAfter time.Dura
 				tunnelsRemoved += deleteNodeAndTunnelsLocked(st, nodeID)
 				nodesEvicted++
 			}
+		}
+	}
+
+	for instID, releasedAt := range st.ReleasedInstances {
+		if now.Sub(releasedAt) > releasedInstanceRetention {
+			delete(st.ReleasedInstances, instID)
 		}
 	}
 	return tunnelsRemoved, nodesEvicted
@@ -510,7 +753,6 @@ func allocateTunnelIP(cidr string, existing map[string]proto.TunnelLease, nodeID
 	}
 
 	for candidate := serverIP.Next(); prefix.Contains(candidate); candidate = candidate.Next() {
-		// Skip the subnet broadcast address (.255 on /24 or last address of prefix).
 		if !prefix.Contains(candidate.Next()) {
 			break
 		}
@@ -554,10 +796,10 @@ func allocateContiguousPorts(start, end uint16, count int, existing map[string]p
 	return nil, ErrNodeCapacityFull
 }
 
-func newTunnelID() (string, error) {
+func newPrefixedID(prefix string) (string, error) {
 	var raw [8]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		return "", fmt.Errorf("generate tunnel id: %w", err)
+		return "", fmt.Errorf("generate id: %w", err)
 	}
-	return "tun_" + hex.EncodeToString(raw[:]), nil
+	return prefix + hex.EncodeToString(raw[:]), nil
 }

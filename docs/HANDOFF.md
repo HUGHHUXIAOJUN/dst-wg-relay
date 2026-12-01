@@ -89,9 +89,17 @@
   2. **海外源服严禁“国内服务器 ↔ 裸 WireGuard ↔ 海外源服”**：裸 WireGuard 协议特征明显，跨境长期高频 UDP 极易遭遇运营商 QoS 限速/丢包，且极易触犯国内云厂商关于未资质跨境隧道的服务条款红线。
   3. **海外源服的正确加速姿势**：使用 **`国内玩家 ──(正常原生游戏 UDP 包，非 WireGuard)──▶ 香港/日韩优化线路 Relay ══(海外机房内 WireGuard)══▶ 日本/新加坡源服`** —— 跨境段跑纯粹合法的原生游戏包，WireGuard 仅在海外机房之间运行。
 
+### 4.5 权限极简化、私有/公共节点、恶意节点边界与主动释放联动
+* **客户端免登录防刷与 3.2 幂等重连**：开服客户端无需注册网页账号；首次运行自动在本地持久化 `client-identity.json`（含固定 X25519 密钥对）并以存档 `session_key` 申请隧道——崩溃重连 3 分钟内自动复用原隧道与原端口；控制面按源公网 IP（`MaxTunnelsPerIP = 2`）兜底防假密钥脚本刷爆端口池。
+* **节点私有化与参数不在线改**：参数（如 `--rate-mbps`、`--max-tunnels`、`--private`）在部署启动 `relay-agent` 时确定，网页不做复杂在线编辑。网页账号面向**管理员与贡献节点的注册用户**（提供 `EnrollToken`）；私有节点及私有节点的房间仅对所有者与管理员可见；网页端只保留【释放节点】操作（并在释放前弹窗强警告“会自动停用代理配置、关闭自启并踢掉下面所有房间”）。
+* **恶意公共节点信任边界（重要说明）**：任何中转服务器在原理上都经手该节点的明文/解封包游戏 UDP 数据与连入玩家 IP，**技术上无法彻底阻止恶意节点运行方偷窥或丢包**。本项目已做的是通过 `EnrollToken` + 每节点独立 `node_token` 防止未授权乱注册或越权操作他人节点；最终体验信任保障依靠“官方节点 + 信任说明 + 鼓励自建私有节点”。
+* **主动释放节点联动（`410 Gone` + 关闭自启 + 客户端 `404` 退出）**：
+  * 网页主动释放节点会记住当前运行实例 `instance_id` 并返回 **`410 Gone`**；正在运行的老 `relay-agent` 收到 `410` 后清空本地 `wg0` Peer 和 `nftables` 映射，自动取消 systemd / Windows 开机自启并以退出码 `0` 退出（`systemd` 须配 `Restart=on-failure`）；而开服客户端随后心跳拿到 `404`/`410` 会立刻停止本地分流并还原 `server.ini`。
+* **运维友好命令与开机自启**：`relay-agent` 与 `host-client` 均支持 `run` / `status` / `stop` / `restart` / `service install|uninstall|start|stop|restart`（Linux systemd + Windows HKCU Run）。
+
 ---
 
-## 5. 本仓库当前已完成内容（第一版已通过 GitHub CI）
+## 5. 本仓库当前已完成内容（已集成身份、私有节点、服务自启与 CI）
 
 > ✅ **CI 验证情况**：截至提交 `df89258`，GitHub Actions（[ci.yml](../.github/workflows/ci.yml)）中的 `go-test-and-build`（`go vet`、`go test -v -race ./...` 及 Linux `amd64/arm64`、Windows `amd64` 交叉编译）与 `web-portal` 构建已全部首次跑通（注：开发机本地当时未装 Go 编译器，Go 单元测试与跨平台编译由 GitHub Actions 完成验证；`web/portal` 同时在本地与 CI 均已通过）。
 
@@ -141,10 +149,9 @@
 1. **DNS/防火墙增强**：
    - 将 Steam 运行时用到的实际 CM / SDR 域名或端口段抓包核实并补充进 `internal/pkg/gamespec/gamespec.go`，避免某地区 Steam 认证超时。
    - 在 `nftables` 和 `tc` 上增加针对单 Peer 的 UDP Flood 速率限制与防僵尸连接主动剔除。
-2. **控制面切换真实数据库、用户与节点独立鉴权**：
-   - 基于 `internal/control/store/schema.sql` 接入 SQLite（`modernc.org/sqlite`）或 PostgreSQL（`pgx`）。
-   - 接入正式账号登录（邮箱/GitHub/QQ 扫码）和单账号最大端口数/房间数配额限制。
-   - **公益节点独立 Token 体系**：把目前所有中转节点共用的单个 `--admin-token` 升级为“每台公益节点独立签发 `node_token`”（写入数据库并支持后台随时吊销）。当第三方贡献的公益机到期弃用后，直接吊销其专属 Token 即可彻底切断认证权限（即使不共用同一个 `node_id` 也无法再注册，且不影响其他在线节点）。
+2. **控制面切换真实数据库（SQLite / PostgreSQL）**：
+   - 目前已具备 `internal/control/auth`（PBKDF2 用户注册登录、个人 `EnrollToken`、私有节点权限、Per-IP 限流、每节点独立 `node_token`）及基于 JSON 原子文件的持久化。
+   - 节点和数据量大后，基于 `internal/control/store/schema.sql` 接入 SQLite（`modernc.org/sqlite`）或 PostgreSQL（`pgx`）即可，接口和业务无需大改。
 3. **客户端打包升级（Wails v2）**：
    - 将 `cmd/host-client` 与 `web/desktop` 用 Wails v2 打包成桌面客户端，加上 Windows UAC 清单或拆成系统服务，做好数字签名或尽量规避杀软误报。
 4. **控制面与 Relay 通信升级**：

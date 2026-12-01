@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"dst-wg-relay/internal/control/allocator"
+	"dst-wg-relay/internal/control/auth"
 	"dst-wg-relay/internal/control/server"
 	"dst-wg-relay/internal/control/store"
 )
@@ -19,12 +20,14 @@ import (
 func main() {
 	listen := flag.String("listen", envOr("DWR_LISTEN", ":8080"), "HTTP listen address")
 	dataPath := flag.String("data", envOr("DWR_DATA", "./data/control-state.json"), "JSON state file path (empty for memory-only)")
-	adminToken := flag.String("admin-token", envOr("DWR_ADMIN_TOKEN", "dev-admin-secret"), "Bearer token required by relay-agent endpoints")
+	adminToken := flag.String("admin-token", envOr("DWR_ADMIN_TOKEN", "dev-admin-secret"), "Admin bearer token for management and official nodes")
 	webDir := flag.String("web-dir", envOr("DWR_WEB_DIR", "./web/portal/dist"), "Optional built web portal directory to serve")
+	trustProxy := flag.Bool("trust-proxy", false, "Trust X-Forwarded-For / X-Real-IP headers from reverse proxy for client IP quota")
 	leaseTTL := flag.Duration("lease-ttl", 3*time.Minute, "Tunnel lease expiration without client heartbeat")
 	nodeOfflineAfter := flag.Duration("node-offline-after", 90*time.Second, "Duration without node heartbeat before marking offline")
 	nodeEvictAfter := flag.Duration("node-evict-after", 10*time.Minute, "Duration without node heartbeat before evicting dead node and orphan tunnels (<0 disables)")
 	maxPerUser := flag.Int("max-tunnels-per-user", 2, "Maximum concurrent active tunnels per user")
+	maxPerIP := flag.Int("max-tunnels-per-ip", 2, "Maximum concurrent active tunnels per source public IP")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -40,7 +43,9 @@ func main() {
 	cfg.NodeOfflineAfter = *nodeOfflineAfter
 	cfg.NodeEvictAfter = *nodeEvictAfter
 	cfg.MaxTunnelsPerUser = *maxPerUser
+	cfg.MaxTunnelsPerIP = *maxPerIP
 	alloc := allocator.New(st, cfg)
+	authSvc := auth.New(st, *adminToken)
 
 	var staticFS fs.FS
 	if *webDir != "" {
@@ -52,6 +57,8 @@ func main() {
 
 	srv := server.New(alloc, server.Options{
 		AdminToken: *adminToken,
+		Auth:       authSvc,
+		TrustProxy: *trustProxy,
 		StaticFS:   staticFS,
 	})
 

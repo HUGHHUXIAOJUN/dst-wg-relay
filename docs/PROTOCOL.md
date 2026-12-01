@@ -2,25 +2,30 @@
 
 所有控制面 HTTP 接口均使用 `application/json`，时间字段统一采用 RFC3339 UTC 字符串。
 
-## 1. 鉴权方式
+## 1. 鉴权与权限边界
 
-* **管理员 / Relay Agent 接口**：请求头携带 `Authorization: Bearer <admin-or-relay-token>`。
-* **客户端接口**：第一版为便于联调，允许配置开发模式免注册或通过 `X-User-ID` / `Authorization: Bearer <user-token>` 标识用户；后续接入正式账号体系时复用同一接口。
+* **管理员（Admin）**：请求头携带 `Authorization: Bearer <admin-token>`（网页端可用用户名 `admin` + `admin-token` 登录），拥有全部节点与房间操作权限。
+* **节点贡献者（User / EnrollToken）**：通过 `/api/v1/auth/register` 注册后获发持久 `enroll_token`。使用 `--enroll-token` 启动 `relay-agent` 即可把节点绑定到自己账号名下（支持 `--private` 设为私有节点）；网页端登录后可在“我的列表”查看自己名下的私有节点与公共节点，并仅允许**释放**自己提交的节点。
+* **中转节点实例密钥（`X-Node-Token` + `X-Relay-Instance`）**：`relay-agent` 启动后本地自动持久化一把全网唯一的 `node_token`，并每次启动生成随机 `instance_id`；后续心跳与拉取快照只允许对应 `node_token`/节点主/管理员操作，节点间互相隔离。
+* **开服客户端（免登录）**：基于本地持久化设备公钥 + `session_key`（3.2 幂等重连防重复建房）及**控制面源 IP 并发限制（默认同 IP 最多 2 个活跃隧道）**防刷；创建时返回一次性的 `control_token`，后续仅持有人、对应节点主或管理员可释放房间。
+* **⚠️ 公共节点信任说明**：中转节点在架构上处于游戏流量转发终点（能观测经过该节点的游戏数据包与连入 IP）。因此虽然可校验节点接入密码，但仍无法从技术上杜绝恶意节点运行方偷窥或篡改包；建议玩家优先使用官方信任的公共节点，或自行注册账号部署**私有节点（`--private`）**仅自己使用。
 
 ---
 
 ## 2. 接口清单
 
-### 2.1 健康检查与游戏模板
+### 2.1 健康检查、游戏模板与账号管理
 * `GET /healthz` → 返回 `{"status":"ok","time":"..."}`
 * `GET /api/v1/games` → 返回支持的游戏配置模板列表（如 `dst`、`palworld` 的进程名与白名单域名）。
+* `POST /api/v1/auth/register` / `POST /api/v1/auth/login` / `GET /api/v1/auth/me` → 节点提交者注册、登录（亦支持 `admin` 登录）与获取个人 `enroll_token`。
 
-### 2.2 节点注册、心跳与快照对账（Control Plane ↔ Relay Agent）
-* `GET /api/v1/nodes`（公开/客户端查询可用公益节点列表，隐藏敏感字段）
+### 2.2 节点注册、心跳、快照对账与释放（Control Plane ↔ Relay Agent / Portal）
+* `GET /api/v1/nodes?scope=usable|mine|public` → 未登录仅返回公开节点；登录后 `usable` 返回“公共+我的私有”，`mine` 返回“仅我提交的节点”。
 * `POST /api/v1/nodes/register`（需认证）
   ```json
   {
     "node_id": "hk-free-01",
+    "instance_id": "inst_...",
     "name": "香港公益节点 01",
     "region": "HK-BGP",
     "public_ip": "203.0.113.10",
@@ -30,14 +35,18 @@
     "port_range_start": 20000,
     "port_range_end": 21000,
     "max_tunnels": 100,
+    "rate_limit_mbps": 10,
+    "is_private": false,
+    "node_token": "ntk_...",
     "probe_url": "https://hk1.example.com/ping"
   }
   ```
-  *(注：`probe_url` 可选；供浏览器直接测算“用户→中转节点”TCP 参考延迟，详见 [LATENCY.md](LATENCY.md)。)*
-* `POST /api/v1/nodes/{id}/heartbeat`（需认证）：Relay 上报当前在线 Peer 数、各隧道 `tunnel_latencies`（`{"tun_xxx": 28}`，中转↔房主毫秒 RTT）及待清理的僵尸 Tunnel ID。
-* `GET /api/v1/nodes/{id}/snapshot`（需认证）：Relay 拉取本节点当前全量 `active` 隧道，执行本地 `wg0 + nftables + tc` 对账。
-* `DELETE /api/v1/nodes/{id}`（需认证）：管理员手动移除节点，或 `relay-agent` 优雅关机时主动自注销（立即清零节点及名下房间）。
-* `POST /api/v1/nodes/{id}/revoke` / `unrevoke`（需认证）：吊销/解封已到期废弃节点；被吊销节点再调 `/register` 或 `/heartbeat` 时返回 `403 Forbidden`，促使失控旧节点立即熔断退出。
+* `POST /api/v1/nodes/{id}/heartbeat`（需认证）
+* `GET /api/v1/nodes/{id}/snapshot`（需认证）
+* `DELETE /api/v1/nodes/{id}`（节点主/管理员/带 `X-Relay-Graceful: 1` 的节点自身）：
+  - **带 `X-Relay-Graceful: 1`**：中转进程计划关机主动告别，秒清节点与房间，下次启动可随时重连。
+  - **网页主动释放（不带 Graceful 头）**：立刻删除节点并**踢掉名下所有房间**，同时把该节点当前 `instance_id` 标为 `410 Gone`；运行中的 `relay-agent` 收到 `410 Gone` 后立即清空 `wg0`/`nftables` 并自动取消开机自启退出；正在开服的客户端心跳拿到 `404` 后自动关闭隧道并还原 `server.ini`。
+* `POST /api/v1/nodes/{id}/revoke` / `unrevoke`（需管理员认证）：拉黑/解封到期废弃节点（返回 `403`）。
 
 ### 2.3 隧道申请、续约与释放（Control Plane ↔ Host Client）
 * `POST /api/v1/tunnels/allocate`

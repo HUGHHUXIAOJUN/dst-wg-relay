@@ -1,3 +1,15 @@
+export interface AuthUser {
+  username: string
+  role: 'admin' | 'user'
+  enroll_token?: string
+  created_at: string
+}
+
+export interface AuthResponse {
+  token: string
+  user: AuthUser
+}
+
 export interface RelayNode {
   node_id: string
   name: string
@@ -6,6 +18,10 @@ export interface RelayNode {
   port_range_start: number
   port_range_end: number
   max_tunnels: number
+  rate_limit_mbps?: number
+  is_private?: boolean
+  owner_username?: string
+  can_manage?: boolean
   probe_url?: string
   active_tunnels: number
   online: boolean
@@ -42,14 +58,31 @@ export interface TunnelLease {
   expires_at: string
 }
 
+const TOKEN_STORAGE_KEY = 'dst_wg_relay_auth_token'
+
+export function getStoredToken(): string {
+  return localStorage.getItem(TOKEN_STORAGE_KEY) || ''
+}
+
+export function setStoredToken(token: string): void {
+  if (!token) {
+    localStorage.removeItem(TOKEN_STORAGE_KEY)
+  } else {
+    localStorage.setItem(TOKEN_STORAGE_KEY, token)
+  }
+}
+
 async function requestJSON<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
-  })
+  const token = getStoredToken()
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string>) ?? {}),
+  }
+  if (token) {
+    headers.Authorization = `Bearer ${token}`
+  }
+
+  const resp = await fetch(url, { ...init, headers })
   const payload = await resp.json()
   if (!resp.ok) {
     throw new Error(payload?.message || `HTTP ${resp.status}`)
@@ -57,8 +90,35 @@ async function requestJSON<T>(url: string, init?: RequestInit): Promise<T> {
   return payload as T
 }
 
-export async function fetchNodes(): Promise<RelayNode[]> {
-  const data = await requestJSON<{ nodes: RelayNode[] }>('/api/v1/nodes')
+export async function authRegister(username: string, password: string): Promise<AuthResponse> {
+  return requestJSON<AuthResponse>('/api/v1/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({ username, password }),
+  })
+}
+
+export async function authLogin(username: string, password: string): Promise<AuthResponse> {
+  return requestJSON<AuthResponse>('/api/v1/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ username, password }),
+  })
+}
+
+export async function fetchMe(): Promise<AuthUser | null> {
+  if (!getStoredToken()) {
+    return null
+  }
+  try {
+    const data = await requestJSON<{ user: AuthUser }>('/api/v1/auth/me')
+    return data.user
+  } catch {
+    setStoredToken('')
+    return null
+  }
+}
+
+export async function fetchNodes(scope: 'usable' | 'mine' | 'public' = 'usable'): Promise<RelayNode[]> {
+  const data = await requestJSON<{ nodes: RelayNode[] }>(`/api/v1/nodes?scope=${encodeURIComponent(scope)}`)
   return data.nodes ?? []
 }
 
@@ -70,6 +130,13 @@ export async function fetchGames(): Promise<GameProfile[]> {
 export async function fetchTunnels(): Promise<TunnelLease[]> {
   const data = await requestJSON<{ tunnels: TunnelLease[] }>('/api/v1/tunnels')
   return data.tunnels ?? []
+}
+
+export async function releaseNode(nodeId: string): Promise<{ deleted_node: string; kicked_tunnels: number }> {
+  return requestJSON<{ deleted_node: string; kicked_tunnels: number }>(
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}`,
+    { method: 'DELETE' },
+  )
 }
 
 export async function releaseTunnel(tunnelId: string): Promise<void> {
@@ -110,7 +177,6 @@ export async function probeRelayTCP(probeUrl: string, timeoutMs = 2500): Promise
   }
 
   try {
-    // 预热一次复用 keep-alive 连接，减少 TCP/TLS 建连对 RTT 参考值的干扰
     await sampleOnce()
     const s1 = await sampleOnce()
     const s2 = await sampleOnce()

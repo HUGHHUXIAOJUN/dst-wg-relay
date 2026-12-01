@@ -1,5 +1,5 @@
 // Package agent coordinates node registration, heartbeat telemetry, snapshot reconciliation,
-// and idle WireGuard peer eviction on a relay host.
+// idle WireGuard peer eviction, and 410-Gone self-teardown on explicit node release.
 package agent
 
 import (
@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -28,7 +29,8 @@ import (
 // Config defines relay node runtime behavior and upstream Control Plane address.
 type Config struct {
 	ControlURL        string
-	AdminToken        string
+	EnrollToken       string // Admin token or registered user's enroll token
+	NodeToken         string // Self-generated unique per-node secret persisted locally
 	Node              proto.NodeRegisterRequest
 	SyncInterval      time.Duration
 	ProbeInterval     time.Duration
@@ -39,7 +41,31 @@ type Config struct {
 	UpstreamDNS       string
 	ProbeListenAddr   string
 	Prober            probe.HostProber
+	OnReleased        func() // Called after flushing rules when control plane returns 410 Gone
 	Logger            *slog.Logger
+}
+
+// RuntimeStatus summarizes current node health for `relay-agent status`.
+type RuntimeStatus struct {
+	NodeID        string            `json:"node_id"`
+	InstanceID    string            `json:"instance_id"`
+	IsPrivate     bool              `json:"is_private"`
+	RateLimitMbps int               `json:"rate_limit_mbps"`
+	Registered    bool              `json:"registered"`
+	ActiveTunnels int               `json:"active_tunnels"`
+	Tunnels       []TunnelSummary   `json:"tunnels,omitempty"`
+	LatenciesMS   map[string]int    `json:"latencies_ms,omitempty"`
+	LastSyncAt    time.Time         `json:"last_sync_at"`
+	LastError     string            `json:"last_error,omitempty"`
+}
+
+// TunnelSummary shows concise live room mapping status on this relay node.
+type TunnelSummary struct {
+	ID         string   `json:"id"`
+	UserID     string   `json:"user_id"`
+	GameID     string   `json:"game_id"`
+	ClientWGIP string   `json:"client_wg_ip"`
+	Ports      []uint16 `json:"ports"`
 }
 
 // Agent runs the control loop for one relay server.
@@ -56,6 +82,9 @@ type Agent struct {
 	nextRegAttempt time.Time
 	lastProbeAt    time.Time
 	latencies      map[string]int
+
+	statusMu sync.RWMutex
+	status   RuntimeStatus
 }
 
 // New constructs a relay Agent wired to wg, nft, qos, and latency probe backends.
@@ -72,6 +101,11 @@ func New(cfg Config, wgMgr wg.Manager, nftMgr nft.Manager, qosMgr qos.Manager) *
 	if cfg.PeerRateMbps <= 0 {
 		cfg.PeerRateMbps = 10
 	}
+	cfg.Node.RateLimitMbps = cfg.PeerRateMbps
+	if cfg.Node.NodeToken == "" && cfg.NodeToken != "" {
+		cfg.Node.NodeToken = cfg.NodeToken
+	}
+
 	return &Agent{
 		cfg:       cfg,
 		wgMgr:     wgMgr,
@@ -81,10 +115,29 @@ func New(cfg Config, wgMgr wg.Manager, nftMgr nft.Manager, qosMgr qos.Manager) *
 		client:    &http.Client{Timeout: 8 * time.Second},
 		games:     gamespec.DefaultRegistry(),
 		latencies: make(map[string]int),
+		status: RuntimeStatus{
+			NodeID:        cfg.Node.NodeID,
+			InstanceID:    cfg.Node.InstanceID,
+			IsPrivate:     cfg.Node.IsPrivate,
+			RateLimitMbps: cfg.PeerRateMbps,
+		},
 	}
 }
 
-// Run starts base firewall rules, optional DNS whitelist proxy, and periodic reconciliation.
+// StatusSnapshot returns a thread-safe copy of the agent's current live state.
+func (a *Agent) StatusSnapshot() RuntimeStatus {
+	a.statusMu.RLock()
+	defer a.statusMu.RUnlock()
+	cp := a.status
+	cp.LatenciesMS = maps.Clone(a.status.LatenciesMS)
+	if len(a.status.Tunnels) > 0 {
+		cp.Tunnels = append([]TunnelSummary(nil), a.status.Tunnels...)
+	}
+	return cp
+}
+
+// Run starts base firewall rules, optional DNS whitelist proxy, /ping probe server,
+// and periodic reconciliation until ctx cancels, node is revoked, or portal releases the instance.
 func (a *Agent) Run(ctx context.Context) error {
 	if err := a.nftMgr.EnsureBase(ctx); err != nil {
 		return fmt.Errorf("ensure base nftables: %w", err)
@@ -127,6 +180,10 @@ func (a *Agent) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
+		if isReleasedError(err) {
+			a.handleExplicitRelease()
+			return nil
+		}
 		return err
 	}
 	defer a.deregisterOnShutdown()
@@ -136,14 +193,21 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	for {
 		if err := a.ReconcileOnce(ctx); err != nil && ctx.Err() == nil {
+			if isReleasedError(err) {
+				a.handleExplicitRelease()
+				return nil
+			}
 			if isFatalAuthError(err) {
-				a.cfg.Logger.Error("node token unauthorized or node revoked; stopping relay-agent to avoid register spam", "err", err)
+				a.setStatusError(err.Error())
+				a.cfg.Logger.Error("node credentials rejected or revoked; stopping relay-agent", "err", err)
 				return err
 			}
+			a.setStatusError(err.Error())
 			a.cfg.Logger.Warn("relay reconcile cycle failed", "err", err)
 		}
 		select {
 		case <-ctx.Done():
+			a.cleanupDataPlane()
 			return nil
 		case <-ticker.C:
 		}
@@ -161,7 +225,7 @@ func (a *Agent) ReconcileOnce(ctx context.Context) error {
 			a.regFailures++
 			backoff := retryBackoff(a.regFailures)
 			a.nextRegAttempt = now.Add(backoff)
-			if isFatalAuthError(err) {
+			if isFatalAuthError(err) || isReleasedError(err) {
 				return err
 			}
 			return fmt.Errorf("%w (next retry in %s)", err, backoff)
@@ -184,7 +248,6 @@ func (a *Agent) ReconcileOnce(ctx context.Context) error {
 		return err
 	}
 
-	// Filter out stale tunnels immediately so local nft/wg cleanup occurs in the same tick.
 	staleSet := make(map[string]struct{}, len(staleIDs))
 	for _, id := range staleIDs {
 		staleSet[id] = struct{}{}
@@ -193,6 +256,7 @@ func (a *Agent) ReconcileOnce(ctx context.Context) error {
 	peers := make([]wg.PeerSpec, 0, len(snap.Tunnels))
 	mappings := make([]nft.PortMapping, 0, len(snap.Tunnels)*2)
 	clientIPs := make([]string, 0, len(snap.Tunnels))
+	summaries := make([]TunnelSummary, 0, len(snap.Tunnels))
 
 	for _, tun := range snap.Tunnels {
 		if _, isStale := staleSet[tun.ID]; isStale {
@@ -204,6 +268,13 @@ func (a *Agent) ReconcileOnce(ctx context.Context) error {
 			TunnelID:  tun.ID,
 		})
 		clientIPs = append(clientIPs, tun.ClientWGIP)
+		summaries = append(summaries, TunnelSummary{
+			ID:         tun.ID,
+			UserID:     tun.UserID,
+			GameID:     tun.GameID,
+			ClientWGIP: tun.ClientWGIP,
+			Ports:      append([]uint16(nil), tun.Ports...),
+		})
 		for _, p := range tun.Ports {
 			mappings = append(mappings, nft.PortMapping{
 				PublicPort: p,
@@ -222,7 +293,41 @@ func (a *Agent) ReconcileOnce(ctx context.Context) error {
 	if err := a.qosMgr.SyncPeerLimits(ctx, clientIPs, a.cfg.PeerRateMbps); err != nil {
 		return fmt.Errorf("sync qos limits: %w", err)
 	}
+
+	a.statusMu.Lock()
+	a.status.Registered = a.lastReg
+	a.status.ActiveTunnels = len(summaries)
+	a.status.Tunnels = summaries
+	a.status.LatenciesMS = maps.Clone(latencies)
+	a.status.LastSyncAt = time.Now().UTC()
+	a.status.LastError = ""
+	a.statusMu.Unlock()
 	return nil
+}
+
+func (a *Agent) handleExplicitRelease() {
+	a.cfg.Logger.Warn("node was released from control plane; clearing relay forwarding, disabling autostart, and exiting",
+		"node_id", a.cfg.Node.NodeID, "instance_id", a.cfg.Node.InstanceID)
+	a.lastReg = false
+	a.cleanupDataPlane()
+	if a.cfg.OnReleased != nil {
+		a.cfg.OnReleased()
+	}
+}
+
+func (a *Agent) cleanupDataPlane() {
+	cleanCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = a.nftMgr.SyncPortMappings(cleanCtx, nil)
+	_ = a.wgMgr.SyncPeers(cleanCtx, nil)
+	_ = a.qosMgr.SyncPeerLimits(cleanCtx, nil, 0)
+}
+
+func (a *Agent) setStatusError(msg string) {
+	a.statusMu.Lock()
+	a.status.Registered = a.lastReg
+	a.status.LastError = msg
+	a.statusMu.Unlock()
 }
 
 func (a *Agent) isDomainAllowedByAnyGame(fqdn string) bool {
@@ -237,7 +342,6 @@ func (a *Agent) isDomainAllowedByAnyGame(fqdn string) bool {
 func detectStaleTunnels(tunnels []proto.TunnelLease, stats map[string]wg.PeerStats, now time.Time, staleTTL time.Duration) []string {
 	var stale []string
 	for _, tun := range tunnels {
-		// Give freshly created tunnels a grace period before checking WG handshakes.
 		if now.Sub(tun.CreatedAt) < staleTTL {
 			continue
 		}
@@ -257,11 +361,11 @@ func (a *Agent) registerWithRetry(ctx context.Context) error {
 		if err := a.registerNode(ctx); err == nil {
 			return nil
 		} else {
-			if isFatalAuthError(err) {
-				a.cfg.Logger.Error("registration rejected permanently by control plane", "err", err)
+			if isFatalAuthError(err) || isReleasedError(err) {
 				return err
 			}
 			backoff := retryBackoff(attempt + 1)
+			a.setStatusError(err.Error())
 			a.cfg.Logger.Warn("failed to register node, backing off", "retry_in", backoff.String(), "err", err)
 			select {
 			case <-ctx.Done():
@@ -273,13 +377,17 @@ func (a *Agent) registerWithRetry(ctx context.Context) error {
 }
 
 func (a *Agent) registerNode(ctx context.Context) error {
-	if err := a.doJSON(ctx, http.MethodPost, "/api/v1/nodes/register", a.cfg.Node, nil); err != nil {
+	if err := a.doJSON(ctx, http.MethodPost, "/api/v1/nodes/register", a.cfg.Node, nil, nil); err != nil {
 		return err
 	}
 	a.lastReg = true
 	a.regFailures = 0
 	a.nextRegAttempt = time.Time{}
-	a.cfg.Logger.Info("registered node with control plane", "node_id", a.cfg.Node.NodeID)
+	a.statusMu.Lock()
+	a.status.Registered = true
+	a.status.LastError = ""
+	a.statusMu.Unlock()
+	a.cfg.Logger.Info("registered node with control plane", "node_id", a.cfg.Node.NodeID, "private", a.cfg.Node.IsPrivate)
 	return nil
 }
 
@@ -290,43 +398,15 @@ func (a *Agent) deregisterOnShutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	path := fmt.Sprintf("/api/v1/nodes/%s", a.cfg.Node.NodeID)
-	if err := a.doJSON(ctx, http.MethodDelete, path, nil, nil); err != nil {
-		a.cfg.Logger.Warn("graceful node deregister failed", "node_id", a.cfg.Node.NodeID, "err", err)
+	headers := map[string]string{"X-Relay-Graceful": "1"}
+	if err := a.doJSON(ctx, http.MethodDelete, path, nil, nil, headers); err != nil {
+		if !isReleasedError(err) {
+			a.cfg.Logger.Warn("graceful node deregister failed", "node_id", a.cfg.Node.NodeID, "err", err)
+		}
 		return
 	}
 	a.lastReg = false
 	a.cfg.Logger.Info("gracefully deregistered node from control plane", "node_id", a.cfg.Node.NodeID)
-}
-
-func retryBackoff(attempt int) time.Duration {
-	if attempt <= 1 {
-		return 3 * time.Second
-	}
-	shift := min(attempt-1, 5)
-	d := (3 * time.Second) << shift
-	if d > 60*time.Second {
-		return 60 * time.Second
-	}
-	return d
-}
-
-type apiError struct {
-	Method     string
-	Path       string
-	StatusCode int
-	Body       string
-}
-
-func (e *apiError) Error() string {
-	return fmt.Sprintf("control plane %s %s -> %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
-}
-
-func isFatalAuthError(err error) bool {
-	var ae *apiError
-	if errors.As(err, &ae) {
-		return ae.StatusCode == http.StatusUnauthorized || ae.StatusCode == http.StatusForbidden
-	}
-	return false
 }
 
 func (a *Agent) measureTunnelLatencies(ctx context.Context, tunnels []proto.TunnelLease, staleIDs []string, now time.Time) map[string]int {
@@ -371,20 +451,21 @@ func (a *Agent) measureTunnelLatencies(ctx context.Context, tunnels []proto.Tunn
 func (a *Agent) sendHeartbeat(ctx context.Context, activePeers int, staleIDs []string, latencies map[string]int) error {
 	path := fmt.Sprintf("/api/v1/nodes/%s/heartbeat", a.cfg.Node.NodeID)
 	return a.doJSON(ctx, http.MethodPost, path, proto.NodeHeartbeatRequest{
+		InstanceID:      a.cfg.Node.InstanceID,
 		ActivePeers:     activePeers,
 		StaleTunnelIDs:  staleIDs,
 		TunnelLatencies: latencies,
-	}, nil)
+	}, nil, nil)
 }
 
 func (a *Agent) fetchSnapshot(ctx context.Context) (proto.NodeSnapshotResponse, error) {
 	var snap proto.NodeSnapshotResponse
 	path := fmt.Sprintf("/api/v1/nodes/%s/snapshot", a.cfg.Node.NodeID)
-	err := a.doJSON(ctx, http.MethodGet, path, nil, &snap)
+	err := a.doJSON(ctx, http.MethodGet, path, nil, &snap, nil)
 	return snap, err
 }
 
-func (a *Agent) doJSON(ctx context.Context, method, path string, reqBody any, respBody any) error {
+func (a *Agent) doJSON(ctx context.Context, method, path string, reqBody any, respBody any, extraHeaders map[string]string) error {
 	var bodyReader io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
@@ -401,8 +482,17 @@ func (a *Agent) doJSON(ctx context.Context, method, path string, reqBody any, re
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if a.cfg.AdminToken != "" {
-		req.Header.Set("Authorization", "Bearer "+a.cfg.AdminToken)
+	if a.cfg.EnrollToken != "" {
+		req.Header.Set("Authorization", "Bearer "+a.cfg.EnrollToken)
+	}
+	if a.cfg.NodeToken != "" {
+		req.Header.Set("X-Node-Token", a.cfg.NodeToken)
+	}
+	if a.cfg.Node.InstanceID != "" {
+		req.Header.Set("X-Relay-Instance", a.cfg.Node.InstanceID)
+	}
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
 	}
 
 	resp, err := a.client.Do(req)
@@ -427,4 +517,43 @@ func (a *Agent) doJSON(ctx context.Context, method, path string, reqBody any, re
 		return json.NewDecoder(resp.Body).Decode(respBody)
 	}
 	return nil
+}
+
+func retryBackoff(attempt int) time.Duration {
+	if attempt <= 1 {
+		return 3 * time.Second
+	}
+	shift := min(attempt-1, 5)
+	d := (3 * time.Second) << shift
+	if d > 60*time.Second {
+		return 60 * time.Second
+	}
+	return d
+}
+
+type apiError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	Body       string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("control plane %s %s -> %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
+}
+
+func isFatalAuthError(err error) bool {
+	var ae *apiError
+	if errors.As(err, &ae) {
+		return ae.StatusCode == http.StatusUnauthorized || ae.StatusCode == http.StatusForbidden
+	}
+	return false
+}
+
+func isReleasedError(err error) bool {
+	var ae *apiError
+	if errors.As(err, &ae) {
+		return ae.StatusCode == http.StatusGone
+	}
+	return false
 }

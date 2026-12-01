@@ -94,23 +94,40 @@ go test ./...
 # 终端 1：构建并启动控制面（默认监听 :8080，含控制台接口）
 go run ./cmd/control-server --listen :8080 --data ./data/control-state.json --admin-token dev-admin-secret
 
-# 终端 2：以 DryRun 模式启动 Relay Agent（注册为测试节点并定期对账打印 nftables/wg 操作）
-go run ./cmd/relay-agent \
+# 终端 2：以 DryRun 模式启动 Relay Agent（支持 --private 注册私有节点）
+go run ./cmd/relay-agent run \
   --control http://127.0.0.1:8080 \
-  --admin-token dev-admin-secret \
+  --enroll-token dev-admin-secret \
   --node-id dev-hk-1 \
   --public-ip 203.0.113.10 \
   --dry-run
 
-# 终端 3：运行客户端预览/绑定测试（支持自动扫描饥荒存档并申请连续端口）
-go run ./cmd/host-client \
+# 终端 3：运行客户端（自动持久化设备公钥、3.2 幂等防重房）
+go run ./cmd/host-client run \
   --control http://127.0.0.1:8080 \
   --game dst \
   --shards 2 \
   --dry-run
 ```
 
-### 3. 启动 Web 控制台开发服务器
+### 3. 日常运维指令与开机自启（`relay-agent` / `host-client` 通用）
+两个端均内置以下管理命令，方便在 Linux / Windows 查看状态和加入开机启动：
+
+```bash
+# 查看当前运行状态、已挂载房间/端口与开机自启状态
+relay-agent status
+host-client status
+
+# 安装并开启开机自启（Linux 自动安装 systemd Restart=on-failure 服务；Windows 写入当前用户开机启动）
+sudo relay-agent service install --control https://ctrl.example.com --enroll-token <TOKEN> --node-id hk-1 --public-ip <IP>
+host-client service install --control https://ctrl.example.com --cluster-dir "<存档路径>"
+
+# 常用启停 / 重启 / 关闭自启（网页点击“释放节点”时会自动清空代理规则并关闭开机自启）
+relay-agent service start | stop | restart | uninstall
+host-client stop
+```
+
+### 4. 启动 Web 控制台开发服务器
 ```bash
 cd web/portal
 pnpm install

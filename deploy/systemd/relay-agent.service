@@ -5,9 +5,9 @@ Wants=network-online.target wg-quick@wg0.service
 
 [Service]
 Type=simple
-ExecStart=/opt/dst-wg-relay/relay-agent \
+ExecStart=/opt/dst-wg-relay/relay-agent run \
   --control https://control.example.com \
-  --admin-token CHANGE_ME_ADMIN_TOKEN \
+  --enroll-token CHANGE_ME_ENROLL_OR_ADMIN_TOKEN \
   --node-id hk-01 \
   --name "HK Free Relay 01" \
   --region HK-BGP \
@@ -19,7 +19,7 @@ ExecStart=/opt/dst-wg-relay/relay-agent \
   --port-end 21000 \
   --dns-proxy \
   --rate-mbps 10
-Restart=always
+Restart=on-failure
 RestartSec=3
 
 [Install]

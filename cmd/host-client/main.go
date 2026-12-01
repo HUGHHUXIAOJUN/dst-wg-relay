@@ -2,29 +2,74 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"dst-wg-relay/internal/client/game/dst"
 	"dst-wg-relay/internal/client/tunnel"
 	"dst-wg-relay/internal/pkg/gamespec"
+	"dst-wg-relay/internal/pkg/identity"
+	"dst-wg-relay/internal/pkg/svcctl"
 )
 
+const clientAppName = "host-client"
+
 func main() {
-	controlURL := flag.String("control", "http://127.0.0.1:8080", "Control plane base URL")
-	userID := flag.String("user", defaultUserID(), "User ID / host identifier")
-	nodeID := flag.String("node", "", "Preferred relay node ID (empty picks first online node)")
-	gameID := flag.String("game", "dst", "Game profile ID (see /api/v1/games)")
-	shards := flag.Int("shards", 0, "Number of ports/shards to request (0 uses game default or discovered cluster count)")
-	clusterDir := flag.String("cluster-dir", "", "Optional path to a specific DST Cluster folder (e.g. .../Cluster_1) to align ports automatically")
-	restoreOnExit := flag.Bool("restore-on-exit", true, "Restore original DST server.ini ports when host-client exits")
-	dryRun := flag.Bool("dry-run", false, "Run control lease + config alignment without installing kernel/userspace packet driver")
-	flag.Parse()
+	args := os.Args[1:]
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		switch args[0] {
+		case "run":
+			runClient(args[1:])
+			return
+		case "status":
+			handleStatusCmd(args[1:])
+			return
+		case "stop":
+			handleStopCmd(args[1:])
+			return
+		case "restart":
+			if err := svcctl.ControlService(svcctl.ClientServiceName, "restart"); err != nil {
+				fmt.Fprintf(os.Stderr, "restart failed: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Println("host-client service restarted")
+			return
+		case "service":
+			handleServiceCmd(args[1:])
+			return
+		case "help", "-h", "--help":
+			printUsage()
+			return
+		default:
+			fmt.Fprintf(os.Stderr, "unknown subcommand %q\n", args[0])
+			printUsage()
+			os.Exit(2)
+		}
+	}
+	runClient(args)
+}
+
+func runClient(args []string) {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	controlURL := fs.String("control", envOr("DWR_CONTROL_URL", "http://127.0.0.1:8080"), "Control plane base URL")
+	authToken := fs.String("token", envOr("DWR_TOKEN", ""), "Optional user/enroll token (required when connecting to a private relay node)")
+	stateDir := fs.String("state-dir", envOr("DWR_STATE_DIR", identity.DefaultStateDir()), "Directory for persistent device key and status files")
+	userID := fs.String("user", defaultUserID(), "User ID / host identifier")
+	nodeID := fs.String("node", "", "Preferred relay node ID (empty picks first online node)")
+	gameID := fs.String("game", "dst", "Game profile ID (see /api/v1/games)")
+	shards := fs.Int("shards", 0, "Number of ports/shards to request (0 uses game default or discovered cluster count)")
+	clusterDir := fs.String("cluster-dir", "", "Optional path to a specific DST Cluster folder (e.g. .../Cluster_1) to align ports automatically")
+	restoreOnExit := fs.Bool("restore-on-exit", true, "Restore original DST server.ini ports when host-client exits")
+	dryRun := fs.Bool("dry-run", false, "Run control lease + config alignment without installing kernel/userspace packet driver")
+	_ = fs.Parse(args)
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -35,8 +80,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	clientID, err := identity.LoadOrCreateClient(*stateDir)
+	if err != nil {
+		logger.Error("load persistent client identity failed", "err", err)
+		os.Exit(1)
+	}
+
 	var targetCluster *dst.Cluster
 	shardCount := *shards
+	sessionKey := "default:" + spec.ID
 	if spec.ID == "dst" && *clusterDir != "" {
 		parent := filepath.Dir(*clusterDir)
 		targetName := filepath.Base(*clusterDir)
@@ -55,6 +107,7 @@ func main() {
 			logger.Error("cluster.ini or shards not found inside cluster-dir", "dir", *clusterDir)
 			os.Exit(1)
 		}
+		sessionKey = "dst:" + targetCluster.Name
 		logger.Info("discovered DST cluster", "cluster", targetCluster.Name, "display_name", targetCluster.ClusterDisplayName, "shards", len(targetCluster.Shards))
 		if shardCount <= 0 {
 			shardCount = len(targetCluster.Shards)
@@ -74,10 +127,13 @@ func main() {
 
 	sess := &tunnel.Session{
 		ControlURL: *controlURL,
+		AuthToken:  strings.TrimSpace(*authToken),
 		UserID:     *userID,
 		NodeID:     *nodeID,
 		Game:       spec,
+		SessionKey: sessionKey,
 		ShardCount: shardCount,
+		KeyPair:    clientID.KeyPair,
 		Engine:     &tunnel.DryRunEngine{Logger: logger},
 		Logger:     logger,
 	}
@@ -94,6 +150,7 @@ func main() {
 		"public_connect_addr", fmt.Sprintf("%s:%d", lease.NodePublicIP, lease.Ports[0]),
 		"all_ports", lease.Ports,
 		"client_wg_ip", lease.ClientWGIP,
+		"session_key", sessionKey,
 	)
 
 	if targetCluster != nil {
@@ -116,10 +173,125 @@ func main() {
 		}
 	}
 
+	localTok, _ := identity.RandomHex("loc_", 8)
+	if err := svcctl.StartLocalControlServer(ctx, *stateDir, clientAppName, localTok, func() any {
+		return map[string]any{
+			"running":           true,
+			"autostart_enabled": svcctl.IsAutostartEnabled(svcctl.ClientServiceName),
+			"device_id":         clientID.DeviceID,
+			"session":           sess.StatusSnapshot(),
+		}
+	}, cancel); err != nil {
+		logger.Warn("local status server failed to start", "err", err)
+	}
+
 	if err := sess.Run(ctx); err != nil {
+		if errors.Is(err, tunnel.ErrLeaseEvicted) {
+			logger.Warn("stopped because relay node was released or tunnel was closed remotely")
+			return
+		}
 		logger.Error("tunnel session exited with error", "err", err)
 		os.Exit(1)
 	}
+}
+
+func handleStatusCmd(args []string) {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	stateDir := fs.String("state-dir", envOr("DWR_STATE_DIR", identity.DefaultStateDir()), "State directory")
+	_ = fs.Parse(args)
+
+	autostart := svcctl.IsAutostartEnabled(svcctl.ClientServiceName)
+	payload, running, err := svcctl.QueryLocalStatus(*stateDir, clientAppName)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "status query error: %v\n", err)
+		os.Exit(1)
+	}
+	if !running {
+		out := map[string]any{
+			"running":           false,
+			"autostart_enabled": autostart,
+		}
+		if id, idErr := identity.LoadOrCreateClient(*stateDir); idErr == nil {
+			out["device_id"] = id.DeviceID
+			out["client_public_key"] = id.KeyPair.PublicKey
+		}
+		raw, _ := json.MarshalIndent(out, "", "  ")
+		fmt.Println(string(raw))
+		return
+	}
+	payload["autostart_enabled"] = autostart
+	raw, _ := json.MarshalIndent(payload, "", "  ")
+	fmt.Println(string(raw))
+}
+
+func handleStopCmd(args []string) {
+	fs := flag.NewFlagSet("stop", flag.ExitOnError)
+	stateDir := fs.String("state-dir", envOr("DWR_STATE_DIR", identity.DefaultStateDir()), "State directory")
+	_ = fs.Parse(args)
+
+	if err := svcctl.StopLocalProcess(*stateDir, clientAppName); err != nil {
+		if sysErr := svcctl.ControlService(svcctl.ClientServiceName, "stop"); sysErr == nil {
+			fmt.Println("stopped host-client service")
+			return
+		}
+		fmt.Fprintf(os.Stderr, "stop failed: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("host-client stopping cleanly")
+}
+
+func handleServiceCmd(args []string) {
+	if len(args) == 0 {
+		printUsage()
+		os.Exit(2)
+	}
+	action := args[0]
+	switch action {
+	case "install":
+		exe, err := os.Executable()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "resolve executable: %v\n", err)
+			os.Exit(1)
+		}
+		runArgs := append([]string{"run"}, args[1:]...)
+		if err := svcctl.InstallAutostart(svcctl.Spec{
+			Name:        svcctl.ClientServiceName,
+			Description: "dst-wg-relay Host Client",
+			ExecPath:    exe,
+			Args:        runArgs,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "install autostart failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("installed boot autostart for", svcctl.ClientServiceName)
+	case "uninstall":
+		if err := svcctl.UninstallAutostart(svcctl.ClientServiceName); err != nil {
+			fmt.Fprintf(os.Stderr, "uninstall failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("removed boot autostart for", svcctl.ClientServiceName)
+	case "start", "stop", "restart":
+		if err := svcctl.ControlService(svcctl.ClientServiceName, action); err != nil {
+			fmt.Fprintf(os.Stderr, "service %s failed: %v\n", action, err)
+			os.Exit(1)
+		}
+		fmt.Printf("service %s %s succeeded\n", svcctl.ClientServiceName, action)
+	case "status":
+		handleStatusCmd(args[1:])
+	default:
+		fmt.Fprintf(os.Stderr, "unknown service action %q\n", action)
+		os.Exit(2)
+	}
+}
+
+func printUsage() {
+	fmt.Print(`Usage:
+  host-client [run] [flags]             Connect to relay and align DST shard ports
+  host-client status                    Show live tunnel status, public IP:port, and autostart state
+  host-client stop | restart            Stop or restart host client
+  host-client service install [flags]   Enable boot autostart (systemd on Linux, HKCU Run on Windows)
+  host-client service start|stop|restart|uninstall|status
+`)
 }
 
 func defaultUserID() string {
@@ -128,4 +300,11 @@ func defaultUserID() string {
 		return "local-host"
 	}
 	return "host-" + host
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
 }

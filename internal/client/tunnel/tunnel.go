@@ -1,21 +1,28 @@
-// Package tunnel manages client lease registration, heartbeat renewal, and the
-// data-plane tunnel engine abstraction.
+// Package tunnel manages client lease registration, persistent device keypair reuse,
+// heartbeat renewal, and the data-plane tunnel engine abstraction.
 package tunnel
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"dst-wg-relay/internal/pkg/gamespec"
 	"dst-wg-relay/internal/pkg/proto"
 	"dst-wg-relay/internal/pkg/wgkey"
+)
+
+var (
+	// ErrLeaseEvicted indicates the server deleted the tunnel or released the hosting relay node.
+	ErrLeaseEvicted = errors.New("tunnel lease closed or relay node was released")
 )
 
 // Engine runs the local WireGuard + process split-tunneling data plane.
@@ -46,30 +53,63 @@ func (d *DryRunEngine) Start(ctx context.Context, lease proto.TunnelLease, _ str
 	return nil
 }
 
+// ClientStatus exposes live client state for `host-client status`.
+type ClientStatus struct {
+	TunnelID          string    `json:"tunnel_id"`
+	NodeID            string    `json:"node_id"`
+	GameID            string    `json:"game_id"`
+	SessionKey        string    `json:"session_key"`
+	PublicConnectAddr string    `json:"public_connect_addr"`
+	Ports             []uint16  `json:"ports"`
+	ClientWGIP        string    `json:"client_wg_ip"`
+	PublicKey         string    `json:"client_public_key"`
+	Engine            string    `json:"engine"`
+	ExpiresAt         time.Time `json:"expires_at"`
+	LastHeartbeatAt   time.Time `json:"last_heartbeat_at"`
+	LastError         string    `json:"last_error,omitempty"`
+}
+
 // Session manages one client tunnel lease lifecycle against the Control Plane.
 type Session struct {
 	ControlURL string
+	AuthToken  string // Optional token (required when connecting to a private relay node)
 	UserID     string
 	NodeID     string
 	Game       gamespec.Spec
+	SessionKey string
 	ShardCount int
+	KeyPair    wgkey.KeyPair // Optional persistent X25519 keys for 3.2 idempotent reconnect
 	Engine     Engine
 	Logger     *slog.Logger
 
-	httpClient *http.Client
-	keyPair    wgkey.KeyPair
-	lease      proto.TunnelLease
-	hbInterval time.Duration
+	httpClient   *http.Client
+	lease        proto.TunnelLease
+	controlToken string
+	hbInterval   time.Duration
+
+	statusMu sync.RWMutex
+	status   ClientStatus
 }
 
-// Acquire generates a local X25519 keypair and allocates a tunnel lease from Control Plane.
+// StatusSnapshot returns current live lease status for CLI/UI reporting.
+func (s *Session) StatusSnapshot() ClientStatus {
+	s.statusMu.RLock()
+	defer s.statusMu.RUnlock()
+	cp := s.status
+	cp.Ports = append([]uint16(nil), s.status.Ports...)
+	return cp
+}
+
+// Acquire reuses or generates a local X25519 keypair and allocates (or renews) a tunnel lease.
 func (s *Session) Acquire(ctx context.Context) (proto.TunnelLease, error) {
 	s.httpClient = &http.Client{Timeout: 8 * time.Second}
-	kp, err := wgkey.GenerateKeyPair()
-	if err != nil {
-		return proto.TunnelLease{}, err
+	if s.KeyPair.PrivateKey == "" || s.KeyPair.PublicKey == "" {
+		kp, err := wgkey.GenerateKeyPair()
+		if err != nil {
+			return proto.TunnelLease{}, err
+		}
+		s.KeyPair = kp
 	}
-	s.keyPair = kp
 
 	nodeID := s.NodeID
 	if nodeID == "" {
@@ -84,33 +124,67 @@ func (s *Session) Acquire(ctx context.Context) (proto.TunnelLease, error) {
 		UserID:          s.UserID,
 		NodeID:          nodeID,
 		GameID:          s.Game.ID,
+		SessionKey:      s.SessionKey,
 		ShardCount:      s.ShardCount,
-		ClientPublicKey: kp.PublicKey,
+		ClientPublicKey: s.KeyPair.PublicKey,
 	}
 	var resp proto.AllocateTunnelResponse
-	if err := s.doJSON(ctx, http.MethodPost, "/api/v1/tunnels/allocate", reqPayload, &resp); err != nil {
+	if err := s.doJSON(ctx, http.MethodPost, "/api/v1/tunnels/allocate", reqPayload, &resp, nil); err != nil {
 		return proto.TunnelLease{}, err
 	}
 	s.lease = resp.Tunnel
+	s.controlToken = resp.ControlToken
 	s.hbInterval = time.Duration(resp.HeartbeatIntervalSec) * time.Second
 	if s.hbInterval <= 0 {
 		s.hbInterval = 30 * time.Second
 	}
+
+	pubAddr := ""
+	if len(s.lease.Ports) > 0 {
+		pubAddr = fmt.Sprintf("%s:%d", s.lease.NodePublicIP, s.lease.Ports[0])
+	}
+	s.statusMu.Lock()
+	s.status = ClientStatus{
+		TunnelID:          s.lease.ID,
+		NodeID:            s.lease.NodeID,
+		GameID:            s.lease.GameID,
+		SessionKey:        s.lease.SessionKey,
+		PublicConnectAddr: pubAddr,
+		Ports:             append([]uint16(nil), s.lease.Ports...),
+		ClientWGIP:        s.lease.ClientWGIP,
+		PublicKey:         s.KeyPair.PublicKey,
+		Engine:            s.Engine.Name(),
+		ExpiresAt:         s.lease.ExpiresAt,
+		LastHeartbeatAt:   time.Now().UTC(),
+	}
+	s.statusMu.Unlock()
 	return s.lease, nil
 }
 
-// Run blocks while maintaining Control Plane heartbeats and running the tunnel Engine until ctx ends.
+// Run blocks while maintaining Control Plane heartbeats and running the tunnel Engine until ctx ends
+// or the remote node/tunnel is released (returning ErrLeaseEvicted).
 func (s *Session) Run(ctx context.Context) error {
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	releasedRemotely := false
 	defer func() {
+		if releasedRemotely {
+			return
+		}
 		releaseCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		_ = s.doJSON(releaseCtx, http.MethodDelete, "/api/v1/tunnels/"+s.lease.ID, nil, nil)
+		headers := map[string]string{}
+		if s.controlToken != "" {
+			headers["X-Tunnel-Token"] = s.controlToken
+		}
+		_ = s.doJSON(releaseCtx, http.MethodDelete, "/api/v1/tunnels/"+s.lease.ID, nil, nil, headers)
 		s.Logger.Info("released tunnel lease", "tunnel_id", s.lease.ID)
 	}()
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- s.Engine.Start(ctx, s.lease, s.keyPair.PrivateKey, s.Game)
+		errCh <- s.Engine.Start(runCtx, s.lease, s.KeyPair.PrivateKey, s.Game)
 	}()
 
 	ticker := time.NewTicker(s.hbInterval)
@@ -123,9 +197,28 @@ func (s *Session) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			if err := s.doJSON(ctx, http.MethodPost, "/api/v1/tunnels/"+s.lease.ID+"/heartbeat", nil, nil); err != nil {
+			var hbResp proto.TunnelHeartbeatResponse
+			err := s.doJSON(runCtx, http.MethodPost, "/api/v1/tunnels/"+s.lease.ID+"/heartbeat", proto.TunnelHeartbeatRequest{}, &hbResp, nil)
+			if err != nil {
+				var ae *httpStatusError
+				if errors.As(err, &ae) && (ae.StatusCode == http.StatusNotFound || ae.StatusCode == http.StatusGone) {
+					releasedRemotely = true
+					s.Logger.Warn("relay node released or tunnel closed remotely; tearing down local tunnel", "tunnel_id", s.lease.ID)
+					cancelRun()
+					<-errCh
+					return ErrLeaseEvicted
+				}
+				s.statusMu.Lock()
+				s.status.LastError = err.Error()
+				s.statusMu.Unlock()
 				s.Logger.Warn("tunnel heartbeat failed", "tunnel_id", s.lease.ID, "err", err)
+				continue
 			}
+			s.statusMu.Lock()
+			s.status.ExpiresAt = hbResp.ExpiresAt
+			s.status.LastHeartbeatAt = time.Now().UTC()
+			s.status.LastError = ""
+			s.statusMu.Unlock()
 		}
 	}
 }
@@ -134,7 +227,7 @@ func (s *Session) pickFirstOnlineNode(ctx context.Context) (string, error) {
 	var resp struct {
 		Nodes []proto.NodePublicView `json:"nodes"`
 	}
-	if err := s.doJSON(ctx, http.MethodGet, "/api/v1/nodes", nil, &resp); err != nil {
+	if err := s.doJSON(ctx, http.MethodGet, "/api/v1/nodes", nil, &resp, nil); err != nil {
 		return "", err
 	}
 	for _, n := range resp.Nodes {
@@ -145,7 +238,18 @@ func (s *Session) pickFirstOnlineNode(ctx context.Context) (string, error) {
 	return "", fmt.Errorf("no online relay nodes registered")
 }
 
-func (s *Session) doJSON(ctx context.Context, method, path string, reqBody, respBody any) error {
+type httpStatusError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	Body       string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("api %s %s -> %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
+}
+
+func (s *Session) doJSON(ctx context.Context, method, path string, reqBody, respBody any, extraHeaders map[string]string) error {
 	var bodyReader io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
@@ -162,6 +266,12 @@ func (s *Session) doJSON(ctx context.Context, method, path string, reqBody, resp
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if s.AuthToken != "" {
+		req.Header.Set("Authorization", "Bearer "+s.AuthToken)
+	}
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
+	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return err
@@ -169,7 +279,12 @@ func (s *Session) doJSON(ctx context.Context, method, path string, reqBody, resp
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("api %s %s -> %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(rawErr)))
+		return &httpStatusError{
+			Method:     method,
+			Path:       path,
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(rawErr)),
+		}
 	}
 	if respBody != nil {
 		return json.NewDecoder(resp.Body).Decode(respBody)

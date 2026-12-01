@@ -19,9 +19,36 @@ const (
 	TunnelStatusReleased TunnelStatus = "released"
 )
 
+// AuthRegisterRequest registers a portal account (primarily for node contributors / admins).
+type AuthRegisterRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+// AuthLoginRequest signs into the web portal or admin panel.
+type AuthLoginRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+// AuthUserView exposes safe account details and the node enrollment token.
+type AuthUserView struct {
+	Username    string    `json:"username"`
+	Role        string    `json:"role"` // "admin" or "user"
+	EnrollToken string    `json:"enroll_token,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// AuthResponse returns a bearer session token and the authenticated user profile.
+type AuthResponse struct {
+	Token string       `json:"token"`
+	User  AuthUserView `json:"user"`
+}
+
 // NodeRegisterRequest is sent by relay-agent when registering or updating a relay node.
 type NodeRegisterRequest struct {
 	NodeID         string `json:"node_id"`
+	InstanceID     string `json:"instance_id,omitempty"`
 	Name           string `json:"name"`
 	Region         string `json:"region"`
 	PublicIP       string `json:"public_ip"`
@@ -31,6 +58,9 @@ type NodeRegisterRequest struct {
 	PortRangeStart uint16 `json:"port_range_start"`
 	PortRangeEnd   uint16 `json:"port_range_end"`
 	MaxTunnels     int    `json:"max_tunnels"`
+	RateLimitMbps  int    `json:"rate_limit_mbps,omitempty"`
+	IsPrivate      bool   `json:"is_private,omitempty"`
+	NodeToken      string `json:"node_token,omitempty"`
 	// ProbeURL is an optional HTTP/HTTPS endpoint exposed on the relay node itself
 	// (e.g. https://hk1.example.com/ping) so browsers can measure User -> Relay TCP RTT directly.
 	ProbeURL string `json:"probe_url,omitempty"`
@@ -73,6 +103,7 @@ func (r NodeRegisterRequest) Validate() error {
 // NodeRecord holds full persisted node metadata inside control-server.
 type NodeRecord struct {
 	NodeID         string    `json:"node_id"`
+	InstanceID     string    `json:"instance_id,omitempty"`
 	Name           string    `json:"name"`
 	Region         string    `json:"region"`
 	PublicIP       string    `json:"public_ip"`
@@ -82,13 +113,17 @@ type NodeRecord struct {
 	PortRangeStart uint16    `json:"port_range_start"`
 	PortRangeEnd   uint16    `json:"port_range_end"`
 	MaxTunnels     int       `json:"max_tunnels"`
+	RateLimitMbps  int       `json:"rate_limit_mbps,omitempty"`
+	IsPrivate      bool      `json:"is_private,omitempty"`
+	OwnerUsername  string    `json:"owner_username,omitempty"`
+	NodeToken      string    `json:"node_token,omitempty"`
 	ProbeURL       string    `json:"probe_url,omitempty"`
 	ActiveTunnels  int       `json:"active_tunnels"`
 	Online         bool      `json:"online"`
 	LastSeenAt     time.Time `json:"last_seen_at"`
 }
 
-// NodePublicView exposes safe node status for the portal and clients.
+// NodePublicView exposes safe node status for the portal and clients without leaking secrets.
 type NodePublicView struct {
 	NodeID         string    `json:"node_id"`
 	Name           string    `json:"name"`
@@ -97,6 +132,10 @@ type NodePublicView struct {
 	PortRangeStart uint16    `json:"port_range_start"`
 	PortRangeEnd   uint16    `json:"port_range_end"`
 	MaxTunnels     int       `json:"max_tunnels"`
+	RateLimitMbps  int       `json:"rate_limit_mbps,omitempty"`
+	IsPrivate      bool      `json:"is_private,omitempty"`
+	OwnerUsername  string    `json:"owner_username,omitempty"`
+	CanManage      bool      `json:"can_manage,omitempty"`
 	ProbeURL       string    `json:"probe_url,omitempty"`
 	ActiveTunnels  int       `json:"active_tunnels"`
 	Online         bool      `json:"online"`
@@ -105,6 +144,7 @@ type NodePublicView struct {
 
 // NodeHeartbeatRequest reports relay health, stale tunnel IDs, and relay -> host RTT telemetry.
 type NodeHeartbeatRequest struct {
+	InstanceID      string         `json:"instance_id,omitempty"`
 	ActivePeers     int            `json:"active_peers"`
 	StaleTunnelIDs  []string       `json:"stale_tunnel_ids,omitempty"`
 	TunnelLatencies map[string]int `json:"tunnel_latencies,omitempty"`
@@ -116,6 +156,9 @@ type TunnelLease struct {
 	UserID          string       `json:"user_id"`
 	NodeID          string       `json:"node_id"`
 	GameID          string       `json:"game_id"`
+	SessionKey      string       `json:"session_key,omitempty"`
+	SourceIP        string       `json:"source_ip,omitempty"`
+	ControlToken    string       `json:"control_token,omitempty"`
 	ClientPublicKey string       `json:"client_public_key"`
 	ClientWGIP      string       `json:"client_wg_ip"`
 	ServerWGIP      string       `json:"server_wg_ip"`
@@ -145,13 +188,15 @@ type AllocateTunnelRequest struct {
 	UserID          string `json:"user_id"`
 	NodeID          string `json:"node_id"`
 	GameID          string `json:"game_id"`
+	SessionKey      string `json:"session_key,omitempty"`
 	ShardCount      int    `json:"shard_count"`
 	ClientPublicKey string `json:"client_public_key"`
 }
 
-// AllocateTunnelResponse returns the allocated tunnel lease and recommended heartbeat period.
+// AllocateTunnelResponse returns the allocated tunnel lease, release secret, and heartbeat period.
 type AllocateTunnelResponse struct {
 	Tunnel               TunnelLease `json:"tunnel"`
+	ControlToken         string      `json:"control_token,omitempty"`
 	HeartbeatIntervalSec int         `json:"heartbeat_interval_sec"`
 }
 

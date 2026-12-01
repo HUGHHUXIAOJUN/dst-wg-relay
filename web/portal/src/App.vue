@@ -102,7 +102,7 @@ const cmdRegion = ref('auto')
 const cmdPublicIP = ref('')
 const cmdPortStart = ref(20000)
 const cmdPortEnd = ref(21000)
-const cmdMaxTunnels = ref(20)
+const cmdMaxTunnels = ref(100)
 const cmdRateMbps = ref(10)
 const cmdIdleTimeout = ref('never')
 const cmdTrafficMode = ref('auto')
@@ -129,7 +129,7 @@ const generatedRunCommand = computed(() => {
     `--public-ip ${quoteArg(pubIP)}`,
     `--port-start ${cmdPortStart.value || 20000}`,
     `--port-end ${cmdPortEnd.value || 21000}`,
-    `--max-tunnels ${cmdMaxTunnels.value || 20}`,
+    `--max-tunnels ${cmdMaxTunnels.value || 100}`,
     `--rate-mbps ${cmdRateMbps.value ?? 10}`,
     `--idle-timeout ${quoteArg((cmdIdleTimeout.value || 'never').trim() || 'never')}`,
     `--traffic-mode ${quoteArg(cmdTrafficMode.value || 'auto')}`,
@@ -514,7 +514,7 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
       {{ noticeMsg }}
     </div>
 
-    <!-- 已登录用户展示个人 EnrollToken 与启动参数生成器 -->
+    <!-- 已登录用户展示个人 EnrollToken 与可折叠启动参数生成器 -->
     <section v-if="currentUser" class="info-banner">
       <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px">
         <div>
@@ -524,76 +524,75 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
         <div style="display: flex; gap: 8px">
           <button class="btn" @click="copyText(generatedRunCommand, '节点启动命令')">复制命令</button>
           <button class="btn" @click="showCmdBuilder = !showCmdBuilder">
-            {{ showCmdBuilder ? '收起参数生成器 & 说明' : '展开参数生成器 & 说明' }}
+            {{ showCmdBuilder ? '收起接入命令与参数设置' : '展开接入命令与参数设置' }}
           </button>
         </div>
       </div>
 
-      <div style="font-size: 12px; opacity: 0.9; margin-top: 6px">
-        添加节点启动命令（去掉 <span class="mono">--private</span> 即为所有人可见的公共节点；节点流量超限后可在详情内点击“重置流量”）：
-      </div>
-      <pre class="code-block">{{ generatedRunCommand }}</pre>
-
       <div v-if="showCmdBuilder" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(52, 211, 153, 0.25)">
-        <div style="font-weight: 600; margin-bottom: 4px">可视化参数生成器（修改下方参数会实时更新上方命令）</div>
+        <div style="font-size: 12px; opacity: 0.9">
+          修改下方参数会实时更新启动命令（去掉 <span class="mono">--private</span> 即为所有人可见的公共节点；节点默认容量 100 房间）：
+        </div>
+        <pre class="code-block" style="margin-bottom: 12px">{{ generatedRunCommand }}</pre>
+
         <div class="form-grid">
           <label class="form-label">
-            控制面 URL（--control）
+            <span>控制面地址 (--control)</span>
             <input v-model="cmdControlURL" class="input" placeholder="http://1.95.127.5:8080" />
           </label>
           <label class="form-label">
-            唯一节点 ID（--node-id，多节点不可重复）
-            <input v-model="cmdNodeID" class="input" placeholder="如 node-gz-01" />
+            <span>唯一节点 ID (--node-id)</span>
+            <input v-model="cmdNodeID" class="input" placeholder="如 node-01，多节点须唯一" />
           </label>
           <label class="form-label">
-            网页展示名称（--name）
-            <input v-model="cmdNodeName" class="input" placeholder="如 广州电信公益节点01" />
+            <span>节点名称 (--name)</span>
+            <input v-model="cmdNodeName" class="input" placeholder="如 广州电信节点01" />
           </label>
           <label class="form-label">
-            节点区域（--region，auto 自动识别）
-            <input v-model="cmdRegion" class="input" placeholder="auto 或 广州电信" />
+            <span>节点区域 (--region)</span>
+            <input v-model="cmdRegion" class="input" placeholder="auto 自动识别或手填" />
           </label>
           <label class="form-label">
-            中转机公网 IP（--public-ip）
+            <span>公网 IP (--public-ip)</span>
             <input v-model="cmdPublicIP" class="input" placeholder="如 1.2.3.4" />
           </label>
           <label class="form-label">
-            开放起始端口（--port-start）
+            <span>起始端口 (--port-start)</span>
             <input v-model.number="cmdPortStart" type="number" class="input" />
           </label>
           <label class="form-label">
-            开放结束端口（--port-end）
+            <span>结束端口 (--port-end)</span>
             <input v-model.number="cmdPortEnd" type="number" class="input" />
           </label>
           <label class="form-label">
-            最大房间数（--max-tunnels）
+            <span>最大房间数 (--max-tunnels)</span>
             <input v-model.number="cmdMaxTunnels" type="number" class="input" />
           </label>
           <label class="form-label">
-            单房限速 Mbps（--rate-mbps，0=不限）
-            <input v-model.number="cmdRateMbps" type="number" class="input" />
+            <span>单房限速 Mbps (--rate-mbps)</span>
+            <input v-model.number="cmdRateMbps" type="number" class="input" placeholder="0 为不限速" />
           </label>
           <label class="form-label">
-            无数据断流时间（--idle-timeout）
+            <span>无数据断流 (--idle-timeout)</span>
             <select v-model="cmdIdleTimeout" class="input">
               <option value="never">never（永远不断，支持24h挂机）</option>
-              <option value="10m">10m（10分钟无数据自动断流）</option>
-              <option value="30m">30m（30分钟无数据自动断流）</option>
-              <option value="1h">1h（1小时无数据自动断流）</option>
+              <option value="10m">10m（10分钟无数据断流）</option>
+              <option value="30m">30m（30分钟无数据断流）</option>
+              <option value="1h">1h（1小时无数据断流）</option>
             </select>
           </label>
           <label class="form-label">
-            流量统计模式（--traffic-mode）
+            <span>流量统计 (--traffic-mode)</span>
             <select v-model="cmdTrafficMode" class="input">
-              <option value="auto">auto（优先 vnstat，否则 /proc/net/dev）</option>
-              <option value="proc">proc（零依赖读取网卡计数）</option>
+              <option value="auto">auto（优先 vnstat，否则 proc）</option>
+              <option value="proc">proc（零依赖读取网卡）</option>
               <option value="vnstat">vnstat（调用 vnstat --json）</option>
               <option value="off">off（关闭监控）</option>
             </select>
           </label>
           <label class="form-label">
-            月度流量上限 GiB（--monthly-limit-gb，0=不限）
-            <input v-model.number="cmdMonthlyLimitGB" type="number" step="0.5" min="0" class="input" />
+            <span>月流量上限 GiB (--monthly-limit-gb)</span>
+            <input v-model.number="cmdMonthlyLimitGB" type="number" step="0.5" min="0" class="input" placeholder="0 表示不限制" />
           </label>
         </div>
 
@@ -653,7 +652,7 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
               <th>当前延迟</th>
               <th>节点类型</th>
               <th>运行状态</th>
-              <th style="text-align: right">操作</th>
+              <th style="text-align: center; width: 96px">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -679,7 +678,7 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
                   {{ nodeStatusBadge(node).label }}
                 </span>
               </td>
-              <td style="text-align: right; white-space: nowrap">
+              <td style="text-align: center; width: 96px; white-space: nowrap">
                 <button
                   v-if="node.can_manage"
                   class="btn btn-danger"
@@ -687,7 +686,7 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
                 >
                   释放
                 </button>
-                <span v-else style="font-size: 12px; color: var(--muted)">查看详情</span>
+                <span v-else style="font-size: 12px; color: var(--muted)">详情</span>
               </td>
             </tr>
             <tr v-if="nodes.length === 0">

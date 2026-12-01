@@ -4,6 +4,7 @@ import {
   fetchGames,
   fetchNodes,
   fetchTunnels,
+  probeRelayTCP,
   releaseTunnel,
   type GameProfile,
   type RelayNode,
@@ -13,9 +14,30 @@ import {
 const nodes = ref<RelayNode[]>([])
 const games = ref<GameProfile[]>([])
 const tunnels = ref<TunnelLease[]>([])
+/** 各中转节点的“当前用户浏览器 -> 中转节点”TCP参考延迟(ms)：undefined=未测/测速中，null=不可达或未配置 */
+const userToRelayMs = ref<Record<string, number | null | undefined>>({})
 const loading = ref(false)
+const probing = ref(false)
 const backendOnline = ref(false)
 const errorMsg = ref('')
+
+async function probeAllNodes() {
+  probing.value = true
+  try {
+    await Promise.all(
+      nodes.value.map(async (node) => {
+        if (!node.online || !node.probe_url) {
+          userToRelayMs.value[node.node_id] = null
+          return
+        }
+        userToRelayMs.value[node.node_id] = undefined
+        userToRelayMs.value[node.node_id] = await probeRelayTCP(node.probe_url)
+      }),
+    )
+  } finally {
+    probing.value = false
+  }
+}
 
 async function refreshAll() {
   loading.value = true
@@ -30,12 +52,29 @@ async function refreshAll() {
     games.value = gameList
     tunnels.value = tunnelList
     backendOnline.value = true
+    void probeAllNodes()
   } catch (err) {
     backendOnline.value = false
     errorMsg.value = err instanceof Error ? err.message : String(err)
   } finally {
     loading.value = false
   }
+}
+
+function formatUserToRelay(nodeId: string): string {
+  const val = userToRelayMs.value[nodeId]
+  if (val === undefined) return '测速中...'
+  if (val === null) return '未配置或不可达'
+  return `${val} ms`
+}
+
+function estimatedTotalMs(t: TunnelLease): number | null {
+  const userHop = userToRelayMs.value[t.node_id]
+  const hostHop = t.relay_to_host_ms
+  if (typeof userHop !== 'number' || typeof hostHop !== 'number') {
+    return null
+  }
+  return userHop + hostHop
 }
 
 async function handleRelease(id: string) {
@@ -65,6 +104,9 @@ onMounted(() => {
         <span :class="['badge', backendOnline ? 'badge-ok' : 'badge-off']">
           {{ backendOnline ? 'Control Plane 已连接' : '未连接控制面 (本地预览)' }}
         </span>
+        <button class="btn" :disabled="probing || !backendOnline" @click="probeAllNodes">
+          {{ probing ? '测速中...' : '重测节点延迟' }}
+        </button>
         <button class="btn" :disabled="loading" @click="refreshAll">
           {{ loading ? '刷新中...' : '刷新状态' }}
         </button>
@@ -90,6 +132,10 @@ go run ./cmd/relay-agent --control http://127.0.0.1:8080 --admin-token dev-admin
           <div>公网入口：<span class="mono">{{ node.public_ip }}</span></div>
           <div>开放端口池：<span class="mono">{{ node.port_range_start }}-{{ node.port_range_end }}</span></div>
           <div>当前并发：<strong>{{ node.active_tunnels }}</strong> / {{ node.max_tunnels }} 房间</div>
+          <div>
+            你 → 节点延迟（网页 TCP 参考）：
+            <strong class="mono">{{ node.online ? formatUserToRelay(node.node_id) : '离线' }}</strong>
+          </div>
         </div>
       </div>
 
@@ -102,7 +148,12 @@ go run ./cmd/relay-agent --control http://127.0.0.1:8080 --admin-token dev-admin
     </section>
 
     <section class="card" style="margin-bottom: 24px">
-      <h2>活跃穿透房间（Tunnels）</h2>
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px">
+        <h2 style="margin-bottom: 6px">活跃穿透房间（Tunnels）</h2>
+        <span style="font-size: 12px; color: var(--muted)">
+          注：网页“你→中转”为浏览器 TCP 参考值，“中转↔房主”为中转机隧道探测值，合计仅作理论延迟参考
+        </span>
+      </div>
       <div style="overflow-x: auto">
         <table>
           <thead>
@@ -112,7 +163,8 @@ go run ./cmd/relay-agent --control http://127.0.0.1:8080 --admin-token dev-admin
               <th>游戏</th>
               <th>节点</th>
               <th>玩家公网连入地址 / 端口组</th>
-              <th>隧道内网 IP</th>
+              <th>中转 ↔ 房主</th>
+              <th>玩家预估总延迟（拆分）</th>
               <th>操作</th>
             </tr>
           </thead>
@@ -123,13 +175,26 @@ go run ./cmd/relay-agent --control http://127.0.0.1:8080 --admin-token dev-admin
               <td>{{ t.game_id }}</td>
               <td class="mono">{{ t.node_id }}</td>
               <td class="mono">{{ t.node_public_ip }}:[{{ t.ports.join(', ') }}]</td>
-              <td class="mono">{{ t.client_wg_ip }}</td>
+              <td class="mono">
+                {{ typeof t.relay_to_host_ms === 'number' ? `${t.relay_to_host_ms} ms` : '待探测' }}
+              </td>
+              <td>
+                <template v-if="estimatedTotalMs(t) !== null">
+                  <strong class="mono">{{ estimatedTotalMs(t) }} ms</strong>
+                  <div style="font-size: 11px; color: var(--muted)">
+                    你→中转 {{ userToRelayMs[t.node_id] }}ms + 中转→房主 {{ t.relay_to_host_ms }}ms
+                  </div>
+                </template>
+                <span v-else style="font-size: 12px; color: var(--muted)">
+                  {{ typeof t.relay_to_host_ms === 'number' ? `房主段 ${t.relay_to_host_ms}ms（待测本机→中转）` : '等待数据' }}
+                </span>
+              </td>
               <td>
                 <button class="btn btn-danger" @click="handleRelease(t.id)">释放端口</button>
               </td>
             </tr>
             <tr v-if="tunnels.length === 0">
-              <td colspan="7" style="color: var(--muted); text-align: center; padding: 20px">
+              <td colspan="8" style="color: var(--muted); text-align: center; padding: 20px">
                 当前没有活跃隧道。运行 <span class="mono">go run ./cmd/host-client --dry-run</span> 可体验一键申请与饥荒端口对齐。
               </td>
             </tr>

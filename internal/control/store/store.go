@@ -115,6 +115,14 @@ func cloneState(src State) State {
 			copy(portsCopy, v.Ports)
 			v.Ports = portsCopy
 		}
+		if v.RelayToHostMS != nil {
+			ms := *v.RelayToHostMS
+			v.RelayToHostMS = &ms
+		}
+		if v.LatencyUpdatedAt != nil {
+			ts := *v.LatencyUpdatedAt
+			v.LatencyUpdatedAt = &ts
+		}
 		out.Tunnels[k] = v
 	}
 	return out

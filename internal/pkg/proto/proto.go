@@ -5,6 +5,7 @@ package proto
 import (
 	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
 	"dst-wg-relay/internal/pkg/wgkey"
@@ -30,6 +31,9 @@ type NodeRegisterRequest struct {
 	PortRangeStart uint16 `json:"port_range_start"`
 	PortRangeEnd   uint16 `json:"port_range_end"`
 	MaxTunnels     int    `json:"max_tunnels"`
+	// ProbeURL is an optional HTTP/HTTPS endpoint exposed on the relay node itself
+	// (e.g. https://hk1.example.com/ping) so browsers can measure User -> Relay TCP RTT directly.
+	ProbeURL string `json:"probe_url,omitempty"`
 }
 
 // Validate checks node registration parameters before persistence.
@@ -60,6 +64,9 @@ func (r NodeRegisterRequest) Validate() error {
 	if r.MaxTunnels <= 0 {
 		return fmt.Errorf("max_tunnels must be > 0")
 	}
+	if r.ProbeURL != "" && !strings.HasPrefix(r.ProbeURL, "http://") && !strings.HasPrefix(r.ProbeURL, "https://") {
+		return fmt.Errorf("probe_url must start with http:// or https://")
+	}
 	return nil
 }
 
@@ -75,6 +82,7 @@ type NodeRecord struct {
 	PortRangeStart uint16    `json:"port_range_start"`
 	PortRangeEnd   uint16    `json:"port_range_end"`
 	MaxTunnels     int       `json:"max_tunnels"`
+	ProbeURL       string    `json:"probe_url,omitempty"`
 	ActiveTunnels  int       `json:"active_tunnels"`
 	Online         bool      `json:"online"`
 	LastSeenAt     time.Time `json:"last_seen_at"`
@@ -89,15 +97,17 @@ type NodePublicView struct {
 	PortRangeStart uint16    `json:"port_range_start"`
 	PortRangeEnd   uint16    `json:"port_range_end"`
 	MaxTunnels     int       `json:"max_tunnels"`
+	ProbeURL       string    `json:"probe_url,omitempty"`
 	ActiveTunnels  int       `json:"active_tunnels"`
 	Online         bool      `json:"online"`
 	LastSeenAt     time.Time `json:"last_seen_at"`
 }
 
-// NodeHeartbeatRequest reports relay health and optional stale tunnel IDs detected via wg0 dump.
+// NodeHeartbeatRequest reports relay health, stale tunnel IDs, and relay -> host RTT telemetry.
 type NodeHeartbeatRequest struct {
-	ActivePeers    int      `json:"active_peers"`
-	StaleTunnelIDs []string `json:"stale_tunnel_ids,omitempty"`
+	ActivePeers     int            `json:"active_peers"`
+	StaleTunnelIDs  []string       `json:"stale_tunnel_ids,omitempty"`
+	TunnelLatencies map[string]int `json:"tunnel_latencies,omitempty"`
 }
 
 // TunnelLease represents one allocated game host tunnel and its assigned ports.
@@ -116,9 +126,18 @@ type TunnelLease struct {
 	NodePublicKey   string       `json:"node_public_key"`
 	DNSServer       string       `json:"dns_server"`
 	Status          TunnelStatus `json:"status"`
-	CreatedAt       time.Time    `json:"created_at"`
-	ExpiresAt       time.Time    `json:"expires_at"`
-	LastHeartbeatAt time.Time    `json:"last_heartbeat_at"`
+	// RelayToHostMS stores the measured RTT (ms) from the relay node to this host inside the tunnel.
+	// Kept separate from browser-measured User -> Relay TCP RTT so both hops stay transparent.
+	RelayToHostMS    *int       `json:"relay_to_host_ms,omitempty"`
+	LatencyUpdatedAt *time.Time `json:"latency_updated_at,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	ExpiresAt        time.Time  `json:"expires_at"`
+	LastHeartbeatAt  time.Time  `json:"last_heartbeat_at"`
+}
+
+// TunnelHeartbeatRequest allows host-client to optionally report its own measured tunnel RTT.
+type TunnelHeartbeatRequest struct {
+	ClientRTTMS *int `json:"client_rtt_ms,omitempty"`
 }
 
 // AllocateTunnelRequest is sent by host-client or portal to reserve ports on a relay node.

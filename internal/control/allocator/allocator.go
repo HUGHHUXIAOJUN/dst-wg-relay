@@ -102,6 +102,7 @@ func (s *Service) RegisterNode(req proto.NodeRegisterRequest, now time.Time) (pr
 			PortRangeStart: req.PortRangeStart,
 			PortRangeEnd:   req.PortRangeEnd,
 			MaxTunnels:     req.MaxTunnels,
+			ProbeURL:       req.ProbeURL,
 			Online:         true,
 			LastSeenAt:     now.UTC(),
 		}
@@ -113,7 +114,8 @@ func (s *Service) RegisterNode(req proto.NodeRegisterRequest, now time.Time) (pr
 	return out, err
 }
 
-// HeartbeatNode marks a relay node alive and drops any stale tunnels reported by the relay.
+// HeartbeatNode marks a relay node alive, updates measured relay->host tunnel RTTs,
+// and drops any stale tunnels reported by the relay.
 func (s *Service) HeartbeatNode(nodeID string, req proto.NodeHeartbeatRequest, now time.Time) (proto.NodeRecord, error) {
 	var out proto.NodeRecord
 	err := s.store.Update(func(st *store.State) error {
@@ -126,8 +128,21 @@ func (s *Service) HeartbeatNode(nodeID string, req proto.NodeHeartbeatRequest, n
 				delete(st.Tunnels, tunID)
 			}
 		}
+		nowUTC := now.UTC()
+		for tunID, rttMS := range req.TunnelLatencies {
+			if rttMS < 0 {
+				continue
+			}
+			if tun, exists := st.Tunnels[tunID]; exists && tun.NodeID == nodeID {
+				ms := rttMS
+				ts := nowUTC
+				tun.RelayToHostMS = &ms
+				tun.LatencyUpdatedAt = &ts
+				st.Tunnels[tunID] = tun
+			}
+		}
 		purgeExpiredLocked(st, now)
-		rec.LastSeenAt = now.UTC()
+		rec.LastSeenAt = nowUTC
 		rec.Online = true
 		st.Nodes[nodeID] = rec
 		rec.ActiveTunnels = countActiveTunnelsLocked(st, nodeID)
@@ -232,8 +247,9 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, now time.Time)
 	return resp, err
 }
 
-// RenewTunnel extends an active tunnel lease.
-func (s *Service) RenewTunnel(tunnelID string, now time.Time) (proto.TunnelHeartbeatResponse, error) {
+// RenewTunnel extends an active tunnel lease and optionally records host-reported tunnel RTT
+// if no recent relay-side latency sample exists yet.
+func (s *Service) RenewTunnel(tunnelID string, req proto.TunnelHeartbeatRequest, now time.Time) (proto.TunnelHeartbeatResponse, error) {
 	var resp proto.TunnelHeartbeatResponse
 	err := s.store.Update(func(st *store.State) error {
 		purgeExpiredLocked(st, now)
@@ -244,6 +260,14 @@ func (s *Service) RenewTunnel(tunnelID string, now time.Time) (proto.TunnelHeart
 		nowUTC := now.UTC()
 		tun.LastHeartbeatAt = nowUTC
 		tun.ExpiresAt = nowUTC.Add(s.cfg.LeaseTTL)
+		if req.ClientRTTMS != nil && *req.ClientRTTMS >= 0 {
+			if tun.RelayToHostMS == nil || tun.LatencyUpdatedAt == nil || nowUTC.Sub(*tun.LatencyUpdatedAt) > time.Minute {
+				ms := *req.ClientRTTMS
+				ts := nowUTC
+				tun.RelayToHostMS = &ms
+				tun.LatencyUpdatedAt = &ts
+			}
+		}
 		st.Tunnels[tunnelID] = tun
 		resp = proto.TunnelHeartbeatResponse{
 			TunnelID:  tun.ID,
@@ -319,6 +343,7 @@ func (s *Service) ListNodes(now time.Time) []proto.NodePublicView {
 			PortRangeStart: node.PortRangeStart,
 			PortRangeEnd:   node.PortRangeEnd,
 			MaxTunnels:     node.MaxTunnels,
+			ProbeURL:       node.ProbeURL,
 			ActiveTunnels:  activeByNode[node.NodeID],
 			Online:         now.Sub(node.LastSeenAt) <= s.cfg.NodeOfflineAfter,
 			LastSeenAt:     node.LastSeenAt,

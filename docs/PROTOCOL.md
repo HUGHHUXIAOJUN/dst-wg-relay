@@ -29,10 +29,12 @@
     "tunnel_cidr": "10.66.0.0/16",
     "port_range_start": 20000,
     "port_range_end": 21000,
-    "max_tunnels": 100
+    "max_tunnels": 100,
+    "probe_url": "https://hk1.example.com/ping"
   }
   ```
-* `POST /api/v1/nodes/{id}/heartbeat`（需认证）：Relay 上报当前在线 Peer 数、各 Tunnel 最近活跃时间或待清理的僵尸 Tunnel ID。
+  *(注：`probe_url` 可选；供浏览器直接测算“用户→中转节点”TCP 参考延迟，详见 [LATENCY.md](LATENCY.md)。)*
+* `POST /api/v1/nodes/{id}/heartbeat`（需认证）：Relay 上报当前在线 Peer 数、各隧道 `tunnel_latencies`（`{"tun_xxx": 28}`，中转↔房主毫秒 RTT）及待清理的僵尸 Tunnel ID。
 * `GET /api/v1/nodes/{id}/snapshot`（需认证）：Relay 拉取本节点当前全量 `active` 隧道，执行本地 `wg0 + nftables + tc` 对账。
 
 ### 2.3 隧道申请、续约与释放（Control Plane ↔ Host Client）
@@ -66,9 +68,9 @@
     "heartbeat_interval_sec": 30
   }
   ```
-* `POST /api/v1/tunnels/{id}/heartbeat`：续期 `expires_at`（返回更新后的租约）。
+* `POST /api/v1/tunnels/{id}/heartbeat`：续期 `expires_at`（可选携带 `{"client_rtt_ms": 30}` 补报客户端自测隧道 RTT）。
 * `DELETE /api/v1/tunnels/{id}`：开服者主动停止穿透，立即释放端口段与内网 IP。
-* `GET /api/v1/tunnels`：查询隧道列表（支持 `?node_id=`、`?user_id=`）。
+* `GET /api/v1/tunnels`：查询隧道列表（支持 `?node_id=`、`?user_id=`，含 `relay_to_host_ms` 房主段实测延迟）。
 
 ---
 

@@ -102,6 +102,7 @@
   - `wg`：内核态 WireGuard `wg` 命令驱动 + `DryRun` 模拟驱动。
   - `nft`：原子 `nft -f -` 脚本生成（Map DNAT + SNAT + Egress 白名单）+ `DryRun` 驱动。
   - `dnsproxy`：纯 Go UDP DNS 代理，实现白名单后缀过滤、DNS 线协议解析与 A/AAAA 结果提取回调。
+  - `probe`：`HostProber` 隧道探活（Linux ICMP / DryRun 模拟）+ `/ping` 浏览器 TCP 参考测速端点（设计说明见 [LATENCY.md](LATENCY.md)）。
   - `qos`：`tc` 单 IP 限速驱动 + `DryRun`。
   - `agent`：控制面注册、心跳、快照全量对账（Reconcile）循环。
 - [x] **客户端核心与饥荒适配器** (`cmd/host-client`, `internal/client/*`)：

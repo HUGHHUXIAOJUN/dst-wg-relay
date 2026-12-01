@@ -145,7 +145,12 @@ func (s *Server) handleAllocateTunnel(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHeartbeatTunnel(w http.ResponseWriter, r *http.Request) {
 	tunID := r.PathValue("id")
-	resp, err := s.alloc.RenewTunnel(tunID, s.nowFn())
+	var req proto.TunnelHeartbeatRequest
+	if err := decodeJSONOptional(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	resp, err := s.alloc.RenewTunnel(tunID, req, s.nowFn())
 	if err != nil {
 		writeServiceError(w, err)
 		return

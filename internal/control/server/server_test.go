@@ -40,6 +40,7 @@ func TestControlPlaneEndToEndHTTP(t *testing.T) {
 		PortRangeStart: 20000,
 		PortRangeEnd:   20020,
 		MaxTunnels:     10,
+		ProbeURL:       "https://hk-1.example.com/ping",
 	})
 
 	// Unauthorized node registration rejected
@@ -104,5 +105,55 @@ func TestControlPlaneEndToEndHTTP(t *testing.T) {
 	}
 	if len(snap.Tunnels) != 1 || snap.Tunnels[0].ID != allocResp.Tunnel.ID {
 		t.Fatalf("unexpected snapshot tunnels: %+v", snap.Tunnels)
+	}
+
+	// Relay reports measured RTT from relay -> host inside the tunnel
+	hbBody, _ := json.Marshal(proto.NodeHeartbeatRequest{
+		ActivePeers: 1,
+		TunnelLatencies: map[string]int{
+			allocResp.Tunnel.ID: 34,
+		},
+	})
+	hbReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/nodes/hk-1/heartbeat", bytes.NewReader(hbBody))
+	hbReq.Header.Set("Content-Type", "application/json")
+	hbReq.Header.Set("Authorization", "Bearer secret-token")
+	hbHTTP, err := http.DefaultClient.Do(hbReq)
+	if err != nil {
+		t.Fatalf("node heartbeat: %v", err)
+	}
+	_ = hbHTTP.Body.Close()
+	if hbHTTP.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on node heartbeat, got %d", hbHTTP.StatusCode)
+	}
+
+	// Verify /api/v1/tunnels reflects RelayToHostMS and /api/v1/nodes exposes ProbeURL
+	tunHTTP, err := http.Get(ts.URL + "/api/v1/tunnels")
+	if err != nil {
+		t.Fatalf("list tunnels: %v", err)
+	}
+	defer tunHTTP.Body.Close()
+	var tunList struct {
+		Tunnels []proto.TunnelLease `json:"tunnels"`
+	}
+	if err := json.NewDecoder(tunHTTP.Body).Decode(&tunList); err != nil {
+		t.Fatalf("decode tunnels: %v", err)
+	}
+	if len(tunList.Tunnels) != 1 || tunList.Tunnels[0].RelayToHostMS == nil || *tunList.Tunnels[0].RelayToHostMS != 34 {
+		t.Fatalf("expected RelayToHostMS=34, got %+v", tunList.Tunnels)
+	}
+
+	nodesHTTP, err := http.Get(ts.URL + "/api/v1/nodes")
+	if err != nil {
+		t.Fatalf("list nodes: %v", err)
+	}
+	defer nodesHTTP.Body.Close()
+	var nodesList struct {
+		Nodes []proto.NodePublicView `json:"nodes"`
+	}
+	if err := json.NewDecoder(nodesHTTP.Body).Decode(&nodesList); err != nil {
+		t.Fatalf("decode nodes: %v", err)
+	}
+	if len(nodesList.Nodes) != 1 || nodesList.Nodes[0].ProbeURL != "https://hk-1.example.com/ping" {
+		t.Fatalf("expected ProbeURL preserved, got %+v", nodesList.Nodes)
 	}
 }

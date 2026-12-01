@@ -12,12 +12,14 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"dst-wg-relay/internal/pkg/gamespec"
 	"dst-wg-relay/internal/pkg/proto"
 	"dst-wg-relay/internal/relay/dnsproxy"
 	"dst-wg-relay/internal/relay/nft"
+	"dst-wg-relay/internal/relay/probe"
 	"dst-wg-relay/internal/relay/qos"
 	"dst-wg-relay/internal/relay/wg"
 )
@@ -28,29 +30,38 @@ type Config struct {
 	AdminToken        string
 	Node              proto.NodeRegisterRequest
 	SyncInterval      time.Duration
+	ProbeInterval     time.Duration
 	StaleHandshakeTTL time.Duration
 	PeerRateMbps      int
 	EnableDNSProxy    bool
 	DNSListenAddr     string
 	UpstreamDNS       string
+	ProbeListenAddr   string
+	Prober            probe.HostProber
 	Logger            *slog.Logger
 }
 
 // Agent runs the control loop for one relay server.
 type Agent struct {
-	cfg     Config
-	wgMgr   wg.Manager
-	nftMgr  nft.Manager
-	qosMgr  qos.Manager
-	client  *http.Client
-	games   map[string]gamespec.Spec
-	lastReg bool
+	cfg         Config
+	wgMgr       wg.Manager
+	nftMgr      nft.Manager
+	qosMgr      qos.Manager
+	prober      probe.HostProber
+	client      *http.Client
+	games       map[string]gamespec.Spec
+	lastReg     bool
+	lastProbeAt time.Time
+	latencies   map[string]int
 }
 
-// New constructs a relay Agent wired to wg, nft, and qos backends.
+// New constructs a relay Agent wired to wg, nft, qos, and latency probe backends.
 func New(cfg Config, wgMgr wg.Manager, nftMgr nft.Manager, qosMgr qos.Manager) *Agent {
 	if cfg.SyncInterval <= 0 {
 		cfg.SyncInterval = 5 * time.Second
+	}
+	if cfg.ProbeInterval <= 0 {
+		cfg.ProbeInterval = 15 * time.Second
 	}
 	if cfg.StaleHandshakeTTL <= 0 {
 		cfg.StaleHandshakeTTL = 5 * time.Minute
@@ -59,12 +70,14 @@ func New(cfg Config, wgMgr wg.Manager, nftMgr nft.Manager, qosMgr qos.Manager) *
 		cfg.PeerRateMbps = 10
 	}
 	return &Agent{
-		cfg:    cfg,
-		wgMgr:  wgMgr,
-		nftMgr: nftMgr,
-		qosMgr: qosMgr,
-		client: &http.Client{Timeout: 8 * time.Second},
-		games:  gamespec.DefaultRegistry(),
+		cfg:       cfg,
+		wgMgr:     wgMgr,
+		nftMgr:    nftMgr,
+		qosMgr:    qosMgr,
+		prober:    cfg.Prober,
+		client:    &http.Client{Timeout: 8 * time.Second},
+		games:     gamespec.DefaultRegistry(),
+		latencies: make(map[string]int),
 	}
 }
 
@@ -95,6 +108,14 @@ func (a *Agent) Run(ctx context.Context) error {
 		go func() {
 			if err := dnsSrv.ListenAndServe(ctx); err != nil && ctx.Err() == nil {
 				a.cfg.Logger.Error("dns proxy stopped", "err", err)
+			}
+		}()
+	}
+
+	if a.cfg.ProbeListenAddr != "" {
+		go func() {
+			if err := probe.ServeHTTPPing(ctx, a.cfg.ProbeListenAddr, a.cfg.Node.NodeID, a.cfg.Logger); err != nil && ctx.Err() == nil {
+				a.cfg.Logger.Error("browser probe endpoint stopped", "err", err)
 			}
 		}()
 	}
@@ -137,7 +158,8 @@ func (a *Agent) ReconcileOnce(ctx context.Context) error {
 	}
 
 	staleIDs := detectStaleTunnels(snap.Tunnels, stats, time.Now().UTC(), a.cfg.StaleHandshakeTTL)
-	if err := a.sendHeartbeat(ctx, len(stats), staleIDs); err != nil {
+	latencies := a.measureTunnelLatencies(ctx, snap.Tunnels, staleIDs, time.Now().UTC())
+	if err := a.sendHeartbeat(ctx, len(stats), staleIDs, latencies); err != nil {
 		return err
 	}
 
@@ -233,11 +255,51 @@ func (a *Agent) registerNode(ctx context.Context) error {
 	return nil
 }
 
-func (a *Agent) sendHeartbeat(ctx context.Context, activePeers int, staleIDs []string) error {
+func (a *Agent) measureTunnelLatencies(ctx context.Context, tunnels []proto.TunnelLease, staleIDs []string, now time.Time) map[string]int {
+	if a.prober == nil || len(tunnels) == 0 {
+		return nil
+	}
+	if !a.lastProbeAt.IsZero() && now.Sub(a.lastProbeAt) < a.cfg.ProbeInterval {
+		return a.latencies
+	}
+
+	staleSet := make(map[string]struct{}, len(staleIDs))
+	for _, id := range staleIDs {
+		staleSet[id] = struct{}{}
+	}
+
+	var (
+		mu        sync.Mutex
+		waitGroup sync.WaitGroup
+		next      = make(map[string]int, len(tunnels))
+	)
+	for _, tun := range tunnels {
+		if _, isStale := staleSet[tun.ID]; isStale {
+			continue
+		}
+		waitGroup.Add(1)
+		go func(id, ip string) {
+			defer waitGroup.Done()
+			if ms, ok := a.prober.ProbeHostMS(ctx, ip); ok {
+				mu.Lock()
+				next[id] = ms
+				mu.Unlock()
+			}
+		}(tun.ID, tun.ClientWGIP)
+	}
+	waitGroup.Wait()
+
+	a.lastProbeAt = now
+	a.latencies = next
+	return next
+}
+
+func (a *Agent) sendHeartbeat(ctx context.Context, activePeers int, staleIDs []string, latencies map[string]int) error {
 	path := fmt.Sprintf("/api/v1/nodes/%s/heartbeat", a.cfg.Node.NodeID)
 	return a.doJSON(ctx, http.MethodPost, path, proto.NodeHeartbeatRequest{
-		ActivePeers:    activePeers,
-		StaleTunnelIDs: staleIDs,
+		ActivePeers:     activePeers,
+		StaleTunnelIDs:  staleIDs,
+		TunnelLatencies: latencies,
 	}, nil)
 }
 

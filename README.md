@@ -27,6 +27,7 @@
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**：三端架构（官网 Control Plane、公益 Relay Node、开服 Host Client）与目录模块职责。
 - **[docs/NETWORK_DESIGN.md](docs/NETWORK_DESIGN.md)**：数据包流转路径（DNAT/SNAT、`nftables` O(1) Map、DNS 联动动态出站白名单防滥用、`WinDivert` 进程分流原理、Linux `sysctl` 基线）。
 - **[docs/PROTOCOL.md](docs/PROTOCOL.md)**：控制面、Relay Agent、客户端之间的 HTTP/JSON 接口契约与端口分配状态机。
+- **[docs/LATENCY.md](docs/LATENCY.md)**：两段延迟拆分设计（`用户↔中转 TCP 参考` vs `中转↔房主隧道探测`）与后续替换 WebRTC/UDP 测速指引。
 
 ---
 
@@ -52,6 +53,7 @@ dst-wg-relay/
 │   │   ├── nft/          # nftables 动态 Map 与白名单 Set 生成 (原子 nft -f - / DryRun)
 │   │   ├── qos/          # Linux tc 单房间限速
 │   │   ├── dnsproxy/     # 10.66.0.1:53 白名单 DNS 代理 + 自动触发防火墙放行
+│   │   ├── probe/        # 隧道内 Relay↔Host 探活 + 浏览器 /ping TCP 测速接口
 │   │   └── agent/        # Relay 周期对账、僵尸握手清理、心跳上报
 │   └── client/
 │       ├── game/dst/     # 饥荒存档扫描、cluster.ini/server.ini 解析、端口备份对齐与还原

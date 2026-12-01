@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -16,6 +17,7 @@ import (
 	"dst-wg-relay/internal/pkg/wgkey"
 	"dst-wg-relay/internal/relay/agent"
 	"dst-wg-relay/internal/relay/nft"
+	"dst-wg-relay/internal/relay/probe"
 	"dst-wg-relay/internal/relay/qos"
 	"dst-wg-relay/internal/relay/wg"
 )
@@ -39,6 +41,8 @@ func main() {
 	enableDNS := flag.Bool("dns-proxy", false, "Start relay whitelist DNS proxy on <server_wg_ip>:53")
 	dnsListen := flag.String("dns-listen", "", "Override DNS listen address (default <server_wg_ip>:53)")
 	upstreamDNS := flag.String("upstream-dns", "1.1.1.1:53", "Upstream recursive DNS server")
+	probeListen := flag.String("probe-listen", envOr("DWR_PROBE_LISTEN", ":18080"), "HTTP /ping listen addr for browser TCP RTT probes (empty disables)")
+	probeURL := flag.String("probe-url", envOr("DWR_PROBE_URL", ""), "Public HTTP/HTTPS /ping URL advertised to web portal (auto-derived if empty)")
 	syncInterval := flag.Duration("sync-interval", 5*time.Second, "Reconciliation polling interval")
 	dryRun := flag.Bool("dry-run", false, "Simulate wg/nftables/tc without Linux root privileges")
 	flag.Parse()
@@ -66,9 +70,10 @@ func main() {
 	}
 
 	var (
-		wgMgr  wg.Manager
-		nftMgr nft.Manager
-		qosMgr qos.Manager
+		wgMgr      wg.Manager
+		nftMgr     nft.Manager
+		qosMgr     qos.Manager
+		hostProber probe.HostProber
 	)
 	nftCfg := nft.Config{
 		TableName:   "dst_relay",
@@ -80,10 +85,24 @@ func main() {
 		wgMgr = wg.NewDryRunManager(logger)
 		nftMgr = nft.NewDryRunManager(nftCfg, logger)
 		qosMgr = qos.NewDryRunManager(logger)
+		hostProber = probe.DryRunProber{}
 	} else {
 		wgMgr = wg.NewCLIManager(*wgIface, logger)
 		nftMgr = nft.NewCLIManager(nftCfg, logger)
 		qosMgr = qos.NewTCManager(*wgIface, logger)
+		hostProber = probe.ICMPPingProber{Timeout: time.Second}
+	}
+
+	resolvedProbeURL := strings.TrimSpace(*probeURL)
+	if resolvedProbeURL == "" && *probeListen != "" {
+		_, port, err := net.SplitHostPort(*probeListen)
+		if err == nil && port != "" {
+			host := *publicIP
+			if *dryRun && host == "203.0.113.10" {
+				host = "127.0.0.1"
+			}
+			resolvedProbeURL = fmt.Sprintf("http://%s:%s/ping", host, port)
+		}
 	}
 
 	ag := agent.New(agent.Config{
@@ -100,13 +119,16 @@ func main() {
 			PortRangeStart: uint16(*portStart),
 			PortRangeEnd:   uint16(*portEnd),
 			MaxTunnels:     *maxTunnels,
+			ProbeURL:       resolvedProbeURL,
 		},
-		SyncInterval:   *syncInterval,
-		PeerRateMbps:   *rateMbps,
-		EnableDNSProxy: *enableDNS,
-		DNSListenAddr:  *dnsListen,
-		UpstreamDNS:    *upstreamDNS,
-		Logger:         logger,
+		SyncInterval:    *syncInterval,
+		PeerRateMbps:    *rateMbps,
+		EnableDNSProxy:  *enableDNS,
+		DNSListenAddr:   *dnsListen,
+		UpstreamDNS:     *upstreamDNS,
+		ProbeListenAddr: *probeListen,
+		Prober:          hostProber,
+		Logger:          logger,
 	}, wgMgr, nftMgr, qosMgr)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

@@ -25,6 +25,15 @@ type RelayIdentity struct {
 	NodeToken string `json:"node_token"`
 }
 
+// RelayRuntime records last known control/node info so offline CLI `release` / `kick` commands
+// work without retyping --control and --node-id.
+type RelayRuntime struct {
+	NodeID     string `json:"node_id"`
+	ControlURL string `json:"control_url"`
+	InstanceID string `json:"instance_id,omitempty"`
+	Instance   string `json:"instance,omitempty"`
+}
+
 // DefaultStateDir returns a writable directory for persistent relay/client state files.
 func DefaultStateDir() string {
 	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
@@ -67,23 +76,39 @@ func LoadOrCreateClient(dir string) (ClientIdentity, error) {
 	return id, nil
 }
 
+// LoadRelay reads an existing per-node secret at <dir>/relay-<nodeID>.json without creating one.
+func LoadRelay(dir, nodeID string) (RelayIdentity, error) {
+	if dir == "" {
+		dir = DefaultStateDir()
+	}
+	path := filepath.Join(dir, "relay-"+sanitizeFilename(nodeID)+".json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return RelayIdentity{}, err
+	}
+	var id RelayIdentity
+	if err := json.Unmarshal(raw, &id); err != nil {
+		return RelayIdentity{}, err
+	}
+	if id.NodeToken == "" {
+		return RelayIdentity{}, errors.New("empty node_token in relay identity")
+	}
+	return id, nil
+}
+
 // LoadOrCreateRelay reads or generates a per-node secret at <dir>/relay-<nodeID>.json.
 func LoadOrCreateRelay(dir, nodeID string) (RelayIdentity, error) {
 	if dir == "" {
 		dir = DefaultStateDir()
 	}
-	safeID := sanitizeFilename(nodeID)
-	path := filepath.Join(dir, "relay-"+safeID+".json")
-	raw, err := os.ReadFile(path)
-	if err == nil {
-		var id RelayIdentity
-		if jsonErr := json.Unmarshal(raw, &id); jsonErr == nil && id.NodeToken != "" {
-			return id, nil
-		}
+	if id, err := LoadRelay(dir, nodeID); err == nil {
+		return id, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return RelayIdentity{}, fmt.Errorf("read relay identity: %w", err)
 	}
 
+	safeID := sanitizeFilename(nodeID)
+	path := filepath.Join(dir, "relay-"+safeID+".json")
 	tok, err := RandomHex("ntk_", 16)
 	if err != nil {
 		return RelayIdentity{}, err
@@ -93,6 +118,32 @@ func LoadOrCreateRelay(dir, nodeID string) (RelayIdentity, error) {
 		return RelayIdentity{}, err
 	}
 	return id, nil
+}
+
+// RelayRuntimeFile returns the persisted runtime metadata path for one relay-agent app instance.
+func RelayRuntimeFile(dir, appName string) string {
+	if dir == "" {
+		dir = DefaultStateDir()
+	}
+	return filepath.Join(dir, sanitizeFilename(appName)+".runtime.json")
+}
+
+// SaveRelayRuntime saves the last used control URL and node ID for CLI `release` / `kick`.
+func SaveRelayRuntime(dir, appName string, rt RelayRuntime) error {
+	return writePrivateJSON(RelayRuntimeFile(dir, appName), rt)
+}
+
+// LoadRelayRuntime loads previously saved relay runtime metadata.
+func LoadRelayRuntime(dir, appName string) (RelayRuntime, error) {
+	raw, err := os.ReadFile(RelayRuntimeFile(dir, appName))
+	if err != nil {
+		return RelayRuntime{}, err
+	}
+	var rt RelayRuntime
+	if err := json.Unmarshal(raw, &rt); err != nil {
+		return RelayRuntime{}, err
+	}
+	return rt, nil
 }
 
 // RandomHex returns prefix + hex(nBytes random bytes).

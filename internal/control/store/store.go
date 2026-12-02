@@ -30,6 +30,14 @@ type SessionRecord struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
+// LoginGuardRecord tracks consecutive wrong login attempts for a normalized username.
+type LoginGuardRecord struct {
+	Key           string    `json:"key"`
+	Failures      int       `json:"failures"`
+	LockedUntil   time.Time `json:"locked_until,omitempty"`
+	LastFailureAt time.Time `json:"last_failure_at,omitempty"`
+}
+
 // State represents the complete persisted control plane snapshot.
 type State struct {
 	Nodes             map[string]proto.NodeRecord  `json:"nodes"`
@@ -39,6 +47,7 @@ type State struct {
 	Users             map[string]UserRecord        `json:"users,omitempty"`
 	Sessions          map[string]SessionRecord     `json:"sessions,omitempty"`
 	EnrollTokens      map[string]string            `json:"enroll_tokens,omitempty"` // enroll_token -> username
+	LoginGuards       map[string]LoginGuardRecord  `json:"login_guards,omitempty"`
 }
 
 // Store defines atomic read/modify transactions over control plane state.
@@ -66,6 +75,7 @@ func NewJSONStore(path string) (*JSONStore, error) {
 			Users:             make(map[string]UserRecord),
 			Sessions:          make(map[string]SessionRecord),
 			EnrollTokens:      make(map[string]string),
+			LoginGuards:       make(map[string]LoginGuardRecord),
 		},
 	}
 	if path == "" {
@@ -145,6 +155,9 @@ func initEmptyMaps(st *State) {
 	if st.EnrollTokens == nil {
 		st.EnrollTokens = make(map[string]string)
 	}
+	if st.LoginGuards == nil {
+		st.LoginGuards = make(map[string]LoginGuardRecord)
+	}
 }
 
 func cloneState(src State) State {
@@ -156,6 +169,7 @@ func cloneState(src State) State {
 		Users:             maps.Clone(src.Users),
 		Sessions:          maps.Clone(src.Sessions),
 		EnrollTokens:      maps.Clone(src.EnrollTokens),
+		LoginGuards:       maps.Clone(src.LoginGuards),
 	}
 	initEmptyMaps(&out)
 	for k, n := range src.Nodes {

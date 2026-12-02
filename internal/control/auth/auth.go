@@ -11,29 +11,55 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"dst-wg-relay/internal/control/store"
 	"dst-wg-relay/internal/pkg/proto"
 )
 
 const (
-	pbkdf2Iterations = 100000
-	saltBytes        = 16
-	hashBytes        = 32
-	sessionTTL       = 7 * 24 * time.Hour
+	pbkdf2Iterations  = 100000
+	saltBytes         = 16
+	hashBytes         = 32
+	sessionTTL        = 7 * 24 * time.Hour
+	maxLoginFailures  = 3
+	loginLockDuration = time.Hour
+	// Precomputed dummy PBKDF2-SHA256 hash so missing usernames still pay symmetric verify cost.
+	dummyPasswordHash = "pbkdf2$100000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 )
 
 var (
 	usernameRE         = regexp.MustCompile(`^[a-zA-Z0-9_-]{3,32}$`)
-	ErrInvalidUsername = errors.New("username must be 3-32 chars of [a-zA-Z0-9_-]")
-	ErrWeakPassword    = errors.New("password must be at least 6 characters")
-	ErrUserExists      = errors.New("username already exists")
-	ErrBadCredentials  = errors.New("invalid username or password")
+	ErrInvalidUsername = errors.New("用户名须为 3-32 位字母、数字、下划线或短横线")
+	ErrWeakPassword    = errors.New("密码须为 6-128 位，不能与用户名相同或为纯空白，且至少包含字母/数字/符号中的两种")
+	ErrUserExists      = errors.New("用户名已存在或不可使用")
+	ErrBadCredentials  = errors.New("用户名或密码错误")
+	ErrLoginLocked     = errors.New("登录失败次数过多，账号已被锁定 1 小时")
 )
+
+// LoginLockedError describes an active 1-hour lockout caused by repeated wrong passwords.
+type LoginLockedError struct {
+	LockedUntil      time.Time
+	RemainingMinutes int
+}
+
+func (e *LoginLockedError) Error() string {
+	mins := e.RemainingMinutes
+	if mins < 1 {
+		mins = 1
+	}
+	return fmt.Sprintf("连续密码错误已达 %d 次，该账号已被锁定 1 小时，请约 %d 分钟后再试（已运行的节点与服务端操作不受影响）", maxLoginFailures, mins)
+}
+
+func (e *LoginLockedError) Unwrap() error {
+	return ErrLoginLocked
+}
 
 // Actor represents an authenticated or anonymous caller identity.
 type Actor struct {
@@ -66,7 +92,7 @@ func (s *Service) Register(username, password string, now time.Time) (proto.Auth
 	if strings.EqualFold(username, "admin") {
 		return proto.AuthResponse{}, ErrUserExists
 	}
-	if len(password) < 6 {
+	if !validatePassword(username, password) {
 		return proto.AuthResponse{}, ErrWeakPassword
 	}
 
@@ -86,8 +112,10 @@ func (s *Service) Register(username, password string, now time.Time) (proto.Auth
 	nowUTC := now.UTC()
 	var resp proto.AuthResponse
 	err = s.store.Update(func(st *store.State) error {
-		if _, exists := st.Users[username]; exists {
-			return ErrUserExists
+		for existingName := range st.Users {
+			if strings.EqualFold(existingName, username) {
+				return ErrUserExists
+			}
 		}
 		user := store.UserRecord{
 			Username:     username,
@@ -112,37 +140,70 @@ func (s *Service) Register(username, password string, now time.Time) (proto.Auth
 	return resp, err
 }
 
-// Login validates credentials (either a registered user or username="admin" with adminToken)
-// and issues a bearer session token.
+// Login validates credentials (either a registered user or username="admin" with adminToken),
+// enforces a 3-attempt 1-hour account lockout persisted in store, and issues a bearer session token.
 func (s *Service) Login(username, password string, now time.Time) (proto.AuthResponse, error) {
 	username = strings.TrimSpace(username)
-	if username == "admin" && s.adminToken != "" && subtle.ConstantTimeCompare([]byte(password), []byte(s.adminToken)) == 1 {
-		return proto.AuthResponse{
-			Token: s.adminToken,
-			User: proto.AuthUserView{
-				Username:    "admin",
-				Role:        "admin",
-				EnrollToken: s.adminToken,
-				CreatedAt:   now.UTC(),
-			},
-		}, nil
+	if username == "" || password == "" {
+		return proto.AuthResponse{}, ErrBadCredentials
 	}
+	guardKey := "user:" + strings.ToLower(username)
+	nowUTC := now.UTC()
 
 	var resp proto.AuthResponse
+	var authErr error
 	err := s.store.Update(func(st *store.State) error {
-		purgeExpiredSessionsLocked(st, now)
-		user, ok := st.Users[username]
-		if !ok || !VerifyPassword(password, user.PasswordHash) {
-			return ErrBadCredentials
+		purgeExpiredSessionsLocked(st, nowUTC)
+		purgeExpiredGuardsLocked(st, nowUTC)
+
+		guard := st.LoginGuards[guardKey]
+		if !guard.LockedUntil.IsZero() && guard.LockedUntil.After(nowUTC) {
+			mins := int(math.Ceil(guard.LockedUntil.Sub(nowUTC).Minutes()))
+			authErr = &LoginLockedError{LockedUntil: guard.LockedUntil, RemainingMinutes: mins}
+			return nil
 		}
-		sessionToken, err := randomPrefixedToken("usr_")
-		if err != nil {
-			return err
+		if !guard.LockedUntil.IsZero() && !guard.LockedUntil.After(nowUTC) {
+			guard = store.LoginGuardRecord{Key: guardKey}
 		}
+
+		if strings.EqualFold(username, "admin") {
+			if s.adminToken != "" && subtle.ConstantTimeCompare([]byte(password), []byte(s.adminToken)) == 1 {
+				delete(st.LoginGuards, guardKey)
+				resp = proto.AuthResponse{
+					Token: s.adminToken,
+					User: proto.AuthUserView{
+						Username:    "admin",
+						Role:        "admin",
+						EnrollToken: s.adminToken,
+						CreatedAt:   nowUTC,
+					},
+				}
+				return nil
+			}
+			authErr = recordLoginFailureLocked(st, guardKey, guard, nowUTC)
+			return nil
+		}
+
+		user, matchedName := findUserCaseInsensitive(st.Users, username)
+		if matchedName == "" {
+			_ = VerifyPassword(password, dummyPasswordHash)
+			authErr = recordLoginFailureLocked(st, guardKey, guard, nowUTC)
+			return nil
+		}
+		if !VerifyPassword(password, user.PasswordHash) {
+			authErr = recordLoginFailureLocked(st, guardKey, guard, nowUTC)
+			return nil
+		}
+
+		sessionToken, tokErr := randomPrefixedToken("usr_")
+		if tokErr != nil {
+			return tokErr
+		}
+		delete(st.LoginGuards, guardKey)
 		st.Sessions[sessionToken] = store.SessionRecord{
 			Token:     sessionToken,
-			Username:  username,
-			ExpiresAt: now.UTC().Add(sessionTTL),
+			Username:  user.Username,
+			ExpiresAt: nowUTC.Add(sessionTTL),
 		}
 		resp = proto.AuthResponse{
 			Token: sessionToken,
@@ -150,7 +211,13 @@ func (s *Service) Login(username, password string, now time.Time) (proto.AuthRes
 		}
 		return nil
 	})
-	return resp, err
+	if err != nil {
+		return proto.AuthResponse{}, err
+	}
+	if authErr != nil {
+		return proto.AuthResponse{}, authErr
+	}
+	return resp, nil
 }
 
 // Authenticate resolves a bearer token into an Actor (returning unauthenticated Actor when empty/unknown).
@@ -227,6 +294,89 @@ func purgeExpiredSessionsLocked(st *store.State, now time.Time) {
 			delete(st.Sessions, tok)
 		}
 	}
+}
+
+func purgeExpiredGuardsLocked(st *store.State, now time.Time) {
+	for key, g := range st.LoginGuards {
+		if !g.LockedUntil.IsZero() && !g.LockedUntil.After(now) {
+			delete(st.LoginGuards, key)
+			continue
+		}
+		if g.LockedUntil.IsZero() && !g.LastFailureAt.IsZero() && now.Sub(g.LastFailureAt) > loginLockDuration {
+			delete(st.LoginGuards, key)
+		}
+	}
+}
+
+func findUserCaseInsensitive(users map[string]store.UserRecord, username string) (store.UserRecord, string) {
+	if u, ok := users[username]; ok {
+		return u, username
+	}
+	for name, u := range users {
+		if strings.EqualFold(name, username) {
+			return u, name
+		}
+	}
+	return store.UserRecord{}, ""
+}
+
+func recordLoginFailureLocked(st *store.State, guardKey string, guard store.LoginGuardRecord, now time.Time) error {
+	if st.LoginGuards == nil {
+		st.LoginGuards = make(map[string]store.LoginGuardRecord)
+	}
+	guard.Key = guardKey
+	guard.Failures++
+	guard.LastFailureAt = now
+	if guard.Failures >= maxLoginFailures {
+		guard.LockedUntil = now.Add(loginLockDuration)
+		st.LoginGuards[guardKey] = guard
+		return &LoginLockedError{LockedUntil: guard.LockedUntil, RemainingMinutes: int(loginLockDuration.Minutes())}
+	}
+	st.LoginGuards[guardKey] = guard
+	remaining := maxLoginFailures - guard.Failures
+	return fmt.Errorf("%w（还剩 %d 次机会，连续错 %d 次将锁定 1 小时）", ErrBadCredentials, remaining, maxLoginFailures)
+}
+
+func validatePassword(username, password string) bool {
+	if len(password) > 128 || utf8.RuneCountInString(password) < 6 {
+		return false
+	}
+	if strings.TrimSpace(password) == "" || strings.EqualFold(password, username) {
+		return false
+	}
+	var hasLower, hasUpper, hasDigit, hasSymbol bool
+	var firstRune rune
+	allSame := true
+	for idx, r := range password {
+		if idx == 0 {
+			firstRune = r
+		} else if r != firstRune {
+			allSame = false
+		}
+		if unicode.IsControl(r) {
+			return false
+		}
+		switch {
+		case unicode.IsLower(r):
+			hasLower = true
+		case unicode.IsUpper(r):
+			hasUpper = true
+		case unicode.IsDigit(r):
+			hasDigit = true
+		default:
+			hasSymbol = true
+		}
+	}
+	if allSame {
+		return false
+	}
+	classes := 0
+	for _, b := range []bool{hasLower, hasUpper, hasDigit, hasSymbol} {
+		if b {
+			classes++
+		}
+	}
+	return classes >= 2
 }
 
 // HashPassword produces a salted PBKDF2-HMAC-SHA256 string.

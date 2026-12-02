@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
+	"strings"
 	"time"
 
 	"dst-wg-relay/internal/control/auth"
@@ -24,6 +25,7 @@ var (
 	ErrNodeOffline         = errors.New("node is offline")
 	ErrNodeTrafficExceeded = errors.New("node monthly traffic limit exceeded")
 	ErrNodeRevoked         = errors.New("node is revoked")
+	ErrNodeConflict        = errors.New("node endpoint or wireguard public key already registered")
 	ErrInstanceReleased    = errors.New("node instance was explicitly released")
 	ErrForbidden           = errors.New("forbidden")
 	ErrUnauthorized        = errors.New("unauthorized")
@@ -67,11 +69,46 @@ func DefaultConfig() Config {
 	}
 }
 
+const (
+	EventSync          = "sync"
+	EventTunnelStopped = "tunnel_stopped"
+	EventNodeReleased  = "node_released"
+	EventNodeStopped   = "node_stopped"
+	EventNodeRevoked   = "node_revoked"
+	EventTrafficReset  = "traffic_reset"
+)
+
+// NodeEvent describes an immediate state transition emitted for active gRPC control push.
+type NodeEvent struct {
+	Type            string
+	NodeID          string
+	InstanceID      string
+	TunnelID        string
+	TrafficResetSeq uint64
+	Reason          string
+	Snapshot        *proto.NodeSnapshotResponse
+}
+
 // Service executes transactional node and tunnel scheduling logic.
 type Service struct {
-	store store.Store
-	cfg   Config
-	games map[string]gamespec.Spec
+	store   store.Store
+	cfg     Config
+	games   map[string]gamespec.Spec
+	onEvent func(NodeEvent)
+}
+
+// SetEventSink registers a callback invoked after state-changing transactions commit.
+func (s *Service) SetEventSink(fn func(NodeEvent)) {
+	s.onEvent = fn
+}
+
+func (s *Service) emitEvents(events []NodeEvent) {
+	if s.onEvent == nil || len(events) == 0 {
+		return
+	}
+	for _, ev := range events {
+		s.onEvent(ev)
+	}
 }
 
 // New creates a new allocator service backed by st.
@@ -134,7 +171,9 @@ func (s *Service) RegisterNode(req proto.NodeRegisterRequest, creds NodeCreds, n
 	}
 
 	var out proto.NodeRecord
+	var purgeEvents []NodeEvent
 	err := s.store.Update(func(st *store.State) error {
+		purgeEvents = nil
 		if instID != "" {
 			if _, released := st.ReleasedInstances[instID]; released {
 				return ErrInstanceReleased
@@ -143,7 +182,19 @@ func (s *Service) RegisterNode(req proto.NodeRegisterRequest, creds NodeCreds, n
 		if reason, revoked := st.RevokedNodes[req.NodeID]; revoked {
 			return fmt.Errorf("%w: %s", ErrNodeRevoked, reason)
 		}
-		purgeExpiredLocked(st, now, s.cfg.NodeOfflineAfter, s.cfg.NodeEvictAfter)
+		_, _, purgeEvents = purgeExpiredLocked(st, now, s.cfg.NodeOfflineAfter, s.cfg.NodeEvictAfter)
+
+		for otherID, other := range st.Nodes {
+			if otherID == req.NodeID {
+				continue
+			}
+			if other.WGPublicKey == req.WGPublicKey {
+				return fmt.Errorf("%w: wireguard public key already used by node %s", ErrNodeConflict, otherID)
+			}
+			if other.PublicIP == req.PublicIP && other.WGPort == req.WGPort {
+				return fmt.Errorf("%w: %s:%d already registered by node %s (use separate --wg-port / --wg-iface for multi-instance)", ErrNodeConflict, req.PublicIP, req.WGPort, otherID)
+			}
+		}
 
 		existing, exists := st.Nodes[req.NodeID]
 		ownerUsername := existing.OwnerUsername
@@ -183,6 +234,11 @@ func (s *Service) RegisterNode(req proto.NodeRegisterRequest, creds NodeCreds, n
 		}
 		trafficExceeded := exists && existing.TrafficExceeded && req.MonthlyTrafficLimitBytes > 0
 
+		var preservedReach *proto.NodeReachability
+		if exists && existing.Reachability != nil && existing.InstanceID == instID {
+			preservedReach = existing.Reachability.Clone()
+		}
+
 		rec := proto.NodeRecord{
 			NodeID:                   req.NodeID,
 			InstanceID:               instID,
@@ -200,6 +256,8 @@ func (s *Service) RegisterNode(req proto.NodeRegisterRequest, creds NodeCreds, n
 			OwnerUsername:            ownerUsername,
 			NodeToken:                nodeTok,
 			ProbeURL:                 req.ProbeURL,
+			UDPProbePort:             req.UDPProbePort,
+			Reachability:             computeNodeReachability(preservedReach),
 			Online:                   true,
 			IdleTimeoutSec:           req.IdleTimeoutSec,
 			ClientOfflineTTLSec:      req.ClientOfflineTTLSec,
@@ -222,6 +280,9 @@ func (s *Service) RegisterNode(req proto.NodeRegisterRequest, creds NodeCreds, n
 		out = rec.Clone()
 		return nil
 	})
+	if err == nil {
+		s.emitEvents(purgeEvents)
+	}
 	return out, err
 }
 
@@ -234,7 +295,9 @@ func (s *Service) HeartbeatNode(nodeID string, req proto.NodeHeartbeatRequest, c
 	}
 
 	var out proto.NodeRecord
+	var purgeEvents []NodeEvent
 	err := s.store.Update(func(st *store.State) error {
+		purgeEvents = nil
 		if instID != "" {
 			if _, released := st.ReleasedInstances[instID]; released {
 				return ErrInstanceReleased
@@ -244,7 +307,7 @@ func (s *Service) HeartbeatNode(nodeID string, req proto.NodeHeartbeatRequest, c
 			deleteNodeAndTunnelsLocked(st, nodeID)
 			return fmt.Errorf("%w: %s", ErrNodeRevoked, reason)
 		}
-		purgeExpiredLocked(st, now, s.cfg.NodeOfflineAfter, s.cfg.NodeEvictAfter)
+		_, _, purgeEvents = purgeExpiredLocked(st, now, s.cfg.NodeOfflineAfter, s.cfg.NodeEvictAfter)
 		rec, ok := st.Nodes[nodeID]
 		if !ok {
 			return ErrNodeNotFound
@@ -299,6 +362,16 @@ func (s *Service) HeartbeatNode(nodeID string, req proto.NodeHeartbeatRequest, c
 
 		rec.LastSeenAt = nowUTC
 		rec.Online = true
+		if req.WGHandshakeOK != nil {
+			if rec.Reachability == nil {
+				rec.Reachability = &proto.NodeReachability{}
+			} else {
+				rec.Reachability = rec.Reachability.Clone()
+			}
+			v := *req.WGHandshakeOK
+			rec.Reachability.WGHandshakeOK = &v
+		}
+		rec.Reachability = computeNodeReachability(rec.Reachability)
 		rec.Status = resolveNodeStatus(rec, now, s.cfg.NodeOfflineAfter)
 		st.Nodes[nodeID] = rec
 		rec.ActiveTunnels = countActiveTunnelsLocked(st, nodeID)
@@ -306,10 +379,11 @@ func (s *Service) HeartbeatNode(nodeID string, req proto.NodeHeartbeatRequest, c
 		out = rec.Clone()
 		return nil
 	})
+	if err == nil {
+		s.emitEvents(purgeEvents)
+	}
 	return out, err
 }
-
-// AllocateTunnel reserves (or idempotently renews via SessionKey+ClientPublicKey) a client WG IP
 // and contiguous relay ports, enforcing private-node access and per-IP/per-user quotas.
 func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Actor, clientIP string, now time.Time) (proto.AllocateTunnelResponse, error) {
 	if req.UserID == "" {
@@ -320,8 +394,11 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 	}
 
 	var resp proto.AllocateTunnelResponse
+	var pendingEvents []NodeEvent
 	err := s.store.Update(func(st *store.State) error {
-		purgeExpiredLocked(st, now, s.cfg.NodeOfflineAfter, s.cfg.NodeEvictAfter)
+		pendingEvents = nil
+		_, _, purgeEvents := purgeExpiredLocked(st, now, s.cfg.NodeOfflineAfter, s.cfg.NodeEvictAfter)
+		pendingEvents = append(pendingEvents, purgeEvents...)
 
 		node, ok := st.Nodes[req.NodeID]
 		if !ok {
@@ -375,6 +452,13 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 						ControlToken:         existing.ControlToken,
 						HeartbeatIntervalSec: s.cfg.HeartbeatIntervalSec,
 					}
+					pendingEvents = append(pendingEvents, NodeEvent{
+						Type:       EventSync,
+						NodeID:     node.NodeID,
+						InstanceID: node.InstanceID,
+						TunnelID:   existing.ID,
+						Snapshot:   buildNodeSnapshotLocked(st, node, now, s.cfg.NodeOfflineAfter),
+					})
 					return nil
 				}
 				// Shard count changed for the same session -> replace cleanly.
@@ -414,7 +498,11 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 		if err != nil {
 			return err
 		}
-		ports, err := allocateContiguousPorts(node.PortRangeStart, node.PortRangeEnd, shards, st.Tunnels, node.NodeID, req.ExcludePorts)
+		portExcludes := req.ExcludePorts
+		if node.UDPProbePort > 0 {
+			portExcludes = append(append([]uint16(nil), req.ExcludePorts...), node.UDPProbePort)
+		}
+		ports, err := allocateContiguousPorts(node.PortRangeStart, node.PortRangeEnd, shards, st.Tunnels, node.NodeID, portExcludes)
 		if err != nil {
 			return err
 		}
@@ -456,16 +544,28 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 			ControlToken:         ctrlTok,
 			HeartbeatIntervalSec: s.cfg.HeartbeatIntervalSec,
 		}
+		pendingEvents = append(pendingEvents, NodeEvent{
+			Type:       EventSync,
+			NodeID:     node.NodeID,
+			InstanceID: node.InstanceID,
+			TunnelID:   tunID,
+			Snapshot:   buildNodeSnapshotLocked(st, node, now, s.cfg.NodeOfflineAfter),
+		})
 		return nil
 	})
+	if err == nil {
+		s.emitEvents(pendingEvents)
+	}
 	return resp, err
 }
 
 // RenewTunnel extends an active tunnel lease and optionally records host-reported tunnel RTT.
 func (s *Service) RenewTunnel(tunnelID string, req proto.TunnelHeartbeatRequest, now time.Time) (proto.TunnelHeartbeatResponse, error) {
 	var resp proto.TunnelHeartbeatResponse
+	var purgeEvents []NodeEvent
 	err := s.store.Update(func(st *store.State) error {
-		purgeExpiredLocked(st, now, s.cfg.NodeOfflineAfter, s.cfg.NodeEvictAfter)
+		purgeEvents = nil
+		_, _, purgeEvents = purgeExpiredLocked(st, now, s.cfg.NodeOfflineAfter, s.cfg.NodeEvictAfter)
 		tun, ok := st.Tunnels[tunnelID]
 		if !ok {
 			return ErrTunnelNotFound
@@ -488,26 +588,91 @@ func (s *Service) RenewTunnel(tunnelID string, req proto.TunnelHeartbeatRequest,
 		}
 		return nil
 	})
+	if err == nil {
+		s.emitEvents(purgeEvents)
+	}
 	return resp, err
 }
 
 // ReleaseTunnel deletes an active tunnel if called by admin, the node owner, or the owning client secret.
 func (s *Service) ReleaseTunnel(tunnelID string, actor auth.Actor, clientControlToken string) error {
-	return s.store.Update(func(st *store.State) error {
+	return s.ReleaseTunnelWithNodeTokenAt(tunnelID, NodeCreds{Actor: actor}, clientControlToken, time.Time{})
+}
+
+// ReleaseTunnelWithNodeToken deletes an active tunnel when authorized by admin, node owner,
+// owning relay-agent X-Node-Token, or client X-Tunnel-Token.
+func (s *Service) ReleaseTunnelWithNodeToken(tunnelID string, creds NodeCreds, clientControlToken string) error {
+	return s.ReleaseTunnelWithNodeTokenAt(tunnelID, creds, clientControlToken, time.Time{})
+}
+
+// ReleaseTunnelWithNodeTokenAt deletes an active tunnel at timestamp now and emits a push event.
+func (s *Service) ReleaseTunnelWithNodeTokenAt(tunnelID string, creds NodeCreds, clientControlToken string, now time.Time) error {
+	var pending []NodeEvent
+	err := s.store.Update(func(st *store.State) error {
+		pending = nil
 		tun, ok := st.Tunnels[tunnelID]
 		if !ok {
 			return ErrTunnelNotFound
 		}
 		node, hasNode := st.Nodes[tun.NodeID]
+		actor := creds.Actor
 		isNodeOwner := hasNode && actor.Authenticated && node.OwnerUsername != "" && node.OwnerUsername == actor.Username
+		isNodeSecret := hasNode && creds.NodeToken != "" && node.NodeToken != "" && subtleEqual(creds.NodeToken, node.NodeToken)
 		hasClientSecret := clientControlToken != "" && tun.ControlToken != "" && subtleEqual(clientControlToken, tun.ControlToken)
-		if !actor.IsAdmin && !isNodeOwner && !hasClientSecret {
-			if !actor.Authenticated && clientControlToken == "" {
+		if !actor.IsAdmin && !isNodeOwner && !isNodeSecret && !hasClientSecret {
+			if !actor.Authenticated && creds.NodeToken == "" && clientControlToken == "" {
 				return ErrUnauthorized
 			}
 			return ErrForbidden
 		}
 		delete(st.Tunnels, tunnelID)
+		if hasNode {
+			pending = append(pending, NodeEvent{
+				Type:       EventTunnelStopped,
+				NodeID:     node.NodeID,
+				InstanceID: node.InstanceID,
+				TunnelID:   tunnelID,
+				Reason:     "tunnel released",
+				Snapshot:   buildNodeSnapshotLocked(st, node, now, s.cfg.NodeOfflineAfter),
+			})
+		}
+		return nil
+	})
+	if err == nil {
+		s.emitEvents(pending)
+	}
+	return err
+}
+
+// UpdateNodeReachability stores external TCP/UDP port probe results measured by Control Plane.
+func (s *Service) UpdateNodeReachability(nodeID, expectedInstanceID string, tcpOK, udpOK *bool, checkedAt time.Time) error {
+	return s.store.Update(func(st *store.State) error {
+		rec, ok := st.Nodes[nodeID]
+		if !ok {
+			return ErrNodeNotFound
+		}
+		if expectedInstanceID != "" && rec.InstanceID != "" && rec.InstanceID != expectedInstanceID {
+			return ErrInstanceReleased
+		}
+		var next *proto.NodeReachability
+		if rec.Reachability != nil {
+			next = rec.Reachability.Clone()
+		} else {
+			next = &proto.NodeReachability{}
+		}
+		if tcpOK != nil {
+			v := *tcpOK
+			next.TCPProbeOK = &v
+		}
+		if udpOK != nil {
+			v := *udpOK
+			next.UDPPortOK = &v
+		}
+		if !checkedAt.IsZero() {
+			next.CheckedAt = checkedAt.UTC()
+		}
+		rec.Reachability = computeNodeReachability(next)
+		st.Nodes[nodeID] = rec
 		return nil
 	})
 }
@@ -517,7 +682,9 @@ func (s *Service) ReleaseTunnel(tunnelID string, actor auth.Actor, clientControl
 // released (410 Gone) so the running relay-agent stops forwarding and disables autostart.
 func (s *Service) DeleteNode(nodeID string, creds NodeCreds, explicitRelease bool, now time.Time) (int, error) {
 	kickedTunnels := 0
+	var ev *NodeEvent
 	err := s.store.Update(func(st *store.State) error {
+		ev = nil
 		existing, ok := st.Nodes[nodeID]
 		if !ok {
 			return ErrNodeNotFound
@@ -535,8 +702,23 @@ func (s *Service) DeleteNode(nodeID string, creds NodeCreds, explicitRelease boo
 			st.ReleasedInstances[existing.InstanceID] = now.UTC()
 		}
 		kickedTunnels = deleteNodeAndTunnelsLocked(st, nodeID)
+		evType := EventNodeStopped
+		reason := "node deregistered"
+		if explicitRelease {
+			evType = EventNodeReleased
+			reason = "node explicitly released"
+		}
+		ev = &NodeEvent{
+			Type:       evType,
+			NodeID:     nodeID,
+			InstanceID: existing.InstanceID,
+			Reason:     reason,
+		}
 		return nil
 	})
+	if err == nil && ev != nil {
+		s.emitEvents([]NodeEvent{*ev})
+	}
 	return kickedTunnels, err
 }
 
@@ -548,14 +730,30 @@ func (s *Service) RevokeNode(nodeID, reason string) error {
 	if reason == "" {
 		reason = "revoked by administrator"
 	}
-	return s.store.Update(func(st *store.State) error {
+	var ev *NodeEvent
+	err := s.store.Update(func(st *store.State) error {
+		ev = nil
+		var instID string
+		if existing, ok := st.Nodes[nodeID]; ok {
+			instID = existing.InstanceID
+		}
 		if st.RevokedNodes == nil {
 			st.RevokedNodes = make(map[string]string)
 		}
 		st.RevokedNodes[nodeID] = reason
 		deleteNodeAndTunnelsLocked(st, nodeID)
+		ev = &NodeEvent{
+			Type:       EventNodeRevoked,
+			NodeID:     nodeID,
+			InstanceID: instID,
+			Reason:     reason,
+		}
 		return nil
 	})
+	if err == nil && ev != nil {
+		s.emitEvents([]NodeEvent{*ev})
+	}
+	return err
 }
 
 // UnrevokeNode removes nodeID from the revocation list so it can register again.
@@ -570,7 +768,9 @@ func (s *Service) UnrevokeNode(nodeID string) error {
 // or immediately cleans up an offline/unreachable node and any leftover tunnels.
 func (s *Service) ResetNodeTraffic(nodeID string, creds NodeCreds, now time.Time) (proto.ResetNodeTrafficResponse, error) {
 	var out proto.ResetNodeTrafficResponse
+	var ev *NodeEvent
 	err := s.store.Update(func(st *store.State) error {
+		ev = nil
 		rec, ok := st.Nodes[nodeID]
 		if !ok {
 			return ErrNodeNotFound
@@ -591,6 +791,12 @@ func (s *Service) ResetNodeTraffic(nodeID string, creds NodeCreds, now time.Time
 				CleanedTunnels: cleaned,
 				Message:        fmt.Sprintf("节点 %s 当前离线无法连接，已清理节点记录与 %d 个残留房间。", nodeID, cleaned),
 			}
+			ev = &NodeEvent{
+				Type:       EventNodeStopped,
+				NodeID:     nodeID,
+				InstanceID: rec.InstanceID,
+				Reason:     "cleaned offline node",
+			}
 			return nil
 		}
 
@@ -605,8 +811,18 @@ func (s *Service) ResetNodeTraffic(nodeID string, creds NodeCreds, now time.Time
 			TrafficResetSeq: rec.TrafficResetSeq,
 			Message:         fmt.Sprintf("已向节点 %s 下发流量重置指令（序号 #%d），节点将在数秒内恢复可用状态。", nodeID, rec.TrafficResetSeq),
 		}
+		ev = &NodeEvent{
+			Type:            EventTrafficReset,
+			NodeID:          nodeID,
+			InstanceID:      rec.InstanceID,
+			TrafficResetSeq: rec.TrafficResetSeq,
+			Snapshot:        buildNodeSnapshotLocked(st, rec, now, s.cfg.NodeOfflineAfter),
+		}
 		return nil
 	})
+	if err == nil && ev != nil {
+		s.emitEvents([]NodeEvent{*ev})
+	}
 	return out, err
 }
 
@@ -614,10 +830,12 @@ func (s *Service) ResetNodeTraffic(nodeID string, creds NodeCreds, now time.Time
 func (s *Service) SweepExpired(now time.Time) (int, int) {
 	tunnelsRemoved := 0
 	nodesEvicted := 0
+	var events []NodeEvent
 	_ = s.store.Update(func(st *store.State) error {
-		tunnelsRemoved, nodesEvicted = purgeExpiredLocked(st, now, s.cfg.NodeOfflineAfter, s.cfg.NodeEvictAfter)
+		tunnelsRemoved, nodesEvicted, events = purgeExpiredLocked(st, now, s.cfg.NodeOfflineAfter, s.cfg.NodeEvictAfter)
 		return nil
 	})
+	s.emitEvents(events)
 	return tunnelsRemoved, nodesEvicted
 }
 
@@ -648,24 +866,34 @@ func (s *Service) GetNodeSnapshot(nodeID string, creds NodeCreds, now time.Time)
 	if s.cfg.NodeEvictAfter > 0 && now.Sub(node.LastSeenAt) > s.cfg.NodeEvictAfter {
 		return proto.NodeSnapshotResponse{}, ErrNodeNotFound
 	}
-	node.Online = now.Sub(node.LastSeenAt) <= s.cfg.NodeOfflineAfter
-	node.Status = resolveNodeStatus(node, now, s.cfg.NodeOfflineAfter)
+	return *buildNodeSnapshotLocked(&st, node, now, s.cfg.NodeOfflineAfter), nil
+}
+
+func buildNodeSnapshotLocked(st *store.State, node proto.NodeRecord, now time.Time, offlineAfter time.Duration) *proto.NodeSnapshotResponse {
+	if !now.IsZero() {
+		node.Online = now.Sub(node.LastSeenAt) <= offlineAfter
+		node.Status = resolveNodeStatus(node, now, offlineAfter)
+	}
 	node.NodeToken = ""
 
 	tunnels := make([]proto.TunnelLease, 0)
 	for _, tun := range st.Tunnels {
-		if tun.NodeID == nodeID && tun.Status == proto.TunnelStatusActive && tun.ExpiresAt.After(now) {
+		if tun.NodeID == node.NodeID && tun.Status == proto.TunnelStatusActive && (now.IsZero() || tun.ExpiresAt.After(now)) {
 			tunnels = append(tunnels, sanitizeTunnelPublic(tun))
 		}
 	}
 	sort.Slice(tunnels, func(i, j int) bool { return tunnels[i].ID < tunnels[j].ID })
 	node.ActiveTunnels = len(tunnels)
 
-	return proto.NodeSnapshotResponse{
+	genAt := now.UTC()
+	if now.IsZero() {
+		genAt = time.Now().UTC()
+	}
+	return &proto.NodeSnapshotResponse{
 		Node:        node.Clone(),
 		Tunnels:     tunnels,
-		GeneratedAt: now.UTC(),
-	}, nil
+		GeneratedAt: genAt,
+	}
 }
 
 // ListNodes returns nodes according to visibility scope ("public", "mine", or default "usable").
@@ -725,6 +953,7 @@ func (s *Service) ListNodes(actor auth.Actor, scope string, now time.Time) []pro
 			OwnerUsername:            cloned.OwnerUsername,
 			CanManage:                canManage,
 			ProbeURL:                 cloned.ProbeURL,
+			Reachability:             cloned.Reachability,
 			ActiveTunnels:            active,
 			Online:                   online,
 			Status:                   status,
@@ -805,16 +1034,20 @@ func subtleEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-func purgeExpiredLocked(st *store.State, now time.Time, nodeOfflineAfter, nodeEvictAfter time.Duration) (int, int) {
+func purgeExpiredLocked(st *store.State, now time.Time, nodeOfflineAfter, nodeEvictAfter time.Duration) (int, int, []NodeEvent) {
 	tunnelsRemoved := 0
+	expiredTunnelNodes := make(map[string]string)
 	for id, tun := range st.Tunnels {
 		if !tun.ExpiresAt.After(now) {
 			delete(st.Tunnels, id)
 			tunnelsRemoved++
+			expiredTunnelNodes[tun.NodeID] = id
 		}
 	}
 
 	nodesEvicted := 0
+	var events []NodeEvent
+	evictedNodeSet := make(map[string]struct{})
 	for nodeID, node := range st.Nodes {
 		evictByDeadline := nodeEvictAfter > 0 && now.Sub(node.LastSeenAt) > nodeEvictAfter
 		evictUnreachableReset := node.TrafficResetPending &&
@@ -824,6 +1057,29 @@ func purgeExpiredLocked(st *store.State, now time.Time, nodeOfflineAfter, nodeEv
 		if evictByDeadline || evictUnreachableReset {
 			tunnelsRemoved += deleteNodeAndTunnelsLocked(st, nodeID)
 			nodesEvicted++
+			evictedNodeSet[nodeID] = struct{}{}
+			events = append(events, NodeEvent{
+				Type:       EventNodeStopped,
+				NodeID:     nodeID,
+				InstanceID: node.InstanceID,
+				Reason:     "node evicted after offline timeout",
+			})
+		}
+	}
+
+	for nodeID, lastTunnelID := range expiredTunnelNodes {
+		if _, evicted := evictedNodeSet[nodeID]; evicted {
+			continue
+		}
+		if node, ok := st.Nodes[nodeID]; ok {
+			events = append(events, NodeEvent{
+				Type:       EventTunnelStopped,
+				NodeID:     nodeID,
+				InstanceID: node.InstanceID,
+				TunnelID:   lastTunnelID,
+				Reason:     "tunnel lease expired",
+				Snapshot:   buildNodeSnapshotLocked(st, node, now, nodeOfflineAfter),
+			})
 		}
 	}
 
@@ -832,7 +1088,7 @@ func purgeExpiredLocked(st *store.State, now time.Time, nodeOfflineAfter, nodeEv
 			delete(st.ReleasedInstances, instID)
 		}
 	}
-	return tunnelsRemoved, nodesEvicted
+	return tunnelsRemoved, nodesEvicted, events
 }
 
 func resolveNodeStatus(node proto.NodeRecord, now time.Time, offlineAfter time.Duration) string {
@@ -960,4 +1216,52 @@ func newPrefixedID(prefix string) (string, error) {
 		return "", fmt.Errorf("generate id: %w", err)
 	}
 	return prefix + hex.EncodeToString(raw[:]), nil
+}
+
+func computeNodeReachability(r *proto.NodeReachability) *proto.NodeReachability {
+	var out *proto.NodeReachability
+	if r != nil {
+		out = r.Clone()
+	} else {
+		out = &proto.NodeReachability{}
+	}
+
+	var warns []string
+	if out.WGHandshakeOK != nil && !*out.WGHandshakeOK {
+		warns = append(warns, "WG端口握手超时(检查51820/udp安全组)")
+	}
+	if out.UDPPortOK != nil && !*out.UDPPortOK {
+		warns = append(warns, "UDP端口池不可达(检查游戏端口段安全组)")
+	}
+	if out.TCPProbeOK != nil && !*out.TCPProbeOK {
+		warns = append(warns, "TCP测速端口不可达(检查probe端口)")
+	}
+	if len(warns) > 0 {
+		out.Status = "warning"
+		out.Summary = strings.Join(warns, "；")
+		return out
+	}
+
+	udpOK := out.UDPPortOK != nil && *out.UDPPortOK
+	tcpOK := out.TCPProbeOK != nil && *out.TCPProbeOK
+	wgOK := out.WGHandshakeOK != nil && *out.WGHandshakeOK
+
+	switch {
+	case wgOK:
+		out.Status = "ok"
+		out.Summary = "安全组放行正常"
+	case udpOK && tcpOK:
+		out.Status = "ok"
+		out.Summary = "TCP/UDP入口可达 (WG待首房验证)"
+	case udpOK:
+		out.Status = "ok"
+		out.Summary = "UDP入口可达 (WG待首房验证)"
+	case tcpOK:
+		out.Status = "ok"
+		out.Summary = "测速TCP端口可达"
+	default:
+		out.Status = "unknown"
+		out.Summary = "待端口可达性检测"
+	}
+	return out
 }

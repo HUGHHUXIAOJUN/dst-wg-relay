@@ -17,7 +17,7 @@
 ### 2.1 健康检查、游戏模板与账号管理
 * `GET /healthz` → 返回 `{"status":"ok","time":"..."}`
 * `GET /api/v1/games` → 返回支持的游戏配置模板列表（如 `dst`、`palworld` 的进程名与白名单域名）。
-* `POST /api/v1/auth/register` / `POST /api/v1/auth/login` / `GET /api/v1/auth/me` → 节点提交者注册、登录（亦支持 `admin` 登录）与获取个人 `enroll_token`。
+* `POST /api/v1/auth/register` / `POST /api/v1/auth/login` / `GET /api/v1/auth/me` → 节点提交者注册、登录（亦支持 `admin` 登录）与获取个人 `enroll_token`。密码采用加盐 PBKDF2-HMAC-SHA256 存储并校验复杂度（6~128 位且至少含字母/数字/符号中两种）；连续输错 3 次返回 `423 Locked` 并锁定该账号网页登录 1 小时（不影响已运行节点与服务端 CLI 操作）。
 
 ### 2.2 节点注册、心跳、快照对账与释放（Control Plane ↔ Relay Agent / Portal）
 * `GET /api/v1/nodes?scope=usable|mine|public` → 未登录仅返回公开节点；登录后 `usable` 返回“公共+我的私有”，`mine` 返回“仅我提交的节点”。
@@ -82,6 +82,15 @@
 * `POST /api/v1/tunnels/{id}/heartbeat`：续期 `expires_at`（可选携带 `{"client_rtt_ms": 30}` 补报客户端自测隧道 RTT）。
 * `DELETE /api/v1/tunnels/{id}`：开服者主动停止穿透，立即释放端口段与内网 IP。
 * `GET /api/v1/tunnels`：查询隧道列表（支持 `?node_id=`、`?user_id=`，含 `relay_to_host_ms` 房主段实测延迟）。
+
+### 2.4 gRPC 主动推送实时同步（Control Plane ↔ Relay Agent，与 HTTP 同端口复用或 `--grpc-listen`）
+* 流式接口：`/dwr.push.v1.RelayControlPush/SubscribeNodeEvents`（Server-Streaming，JSON Codec + Keepalive）。
+* 控制面通过同一端口 HTTP/2 `h2c`（或 TLS HTTPS / 独立 `--grpc-listen`）向在线节点即时下推以下事件，避免等待 5s 轮询周期：
+  * `sync`：新房间创建/端口复用后毫秒级通知节点刷入 WG peer 与 `nftables` 映射；
+  * `tunnel_stopped`：房间被踢出、客户端停止或租约到期时立即清理对应 peer 与端口；
+  * `traffic_reset`：管理员点击重置流量后立即恢复节点转发与计数器；
+  * `node_released`：节点被网页或 `relay-agent release` 释放时立刻触发清空规则、停用自启并以退出码 `0` 退出；
+  * `node_revoked` / `node_stopped`：节点被拉黑停用（`403`）或超时淘汰时通知节点清理规则。
 
 ---
 

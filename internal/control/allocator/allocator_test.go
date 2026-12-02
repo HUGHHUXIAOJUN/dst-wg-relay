@@ -532,3 +532,186 @@ func TestTrafficQuotaBreachResetAndOfflineCleanup(t *testing.T) {
 		t.Fatalf("expected cleaned node removed, got %+v", nodes)
 	}
 }
+
+func TestReachabilitySummaryAndNodeTokenTunnelKick(t *testing.T) {
+	st, _ := store.NewJSONStore("")
+	svc := New(st, DefaultConfig())
+	now := time.Date(2026, 12, 2, 4, 0, 0, 0, time.UTC)
+
+	nodeKP, _ := wgkey.GenerateKeyPair()
+	rec, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID:         "n-reach",
+		InstanceID:     "inst_reach",
+		Name:           "Reach Node",
+		Region:         "GZ",
+		PublicIP:       "1.95.127.5",
+		WGPort:         51820,
+		WGPublicKey:    nodeKP.PublicKey,
+		TunnelCIDR:     "10.66.0.0/24",
+		PortRangeStart: 20000,
+		PortRangeEnd:   20002,
+		MaxTunnels:     5,
+		NodeToken:      "ntk_reach_secret",
+		UDPProbePort:   20002,
+	}, adminCreds("inst_reach"), now)
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+	if rec.Reachability == nil || rec.Reachability.Status != "unknown" {
+		t.Fatalf("expected initial unknown reachability, got %+v", rec.Reachability)
+	}
+
+	// Allocated tunnel must skip UDPProbePort (20002) and get 20000-20001.
+	cKP, _ := wgkey.GenerateKeyPair()
+	allocResp, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "n-reach", GameID: "dst", ShardCount: 2, ClientPublicKey: cKP.PublicKey,
+	}, auth.Actor{}, "9.9.9.9", now)
+	if err != nil {
+		t.Fatalf("AllocateTunnel: %v", err)
+	}
+	if allocResp.Tunnel.Ports[0] != 20000 || allocResp.Tunnel.Ports[1] != 20001 {
+		t.Fatalf("expected ports [20000 20001] avoiding udp probe port 20002, got %v", allocResp.Tunnel.Ports)
+	}
+
+	// External probe sets TCP & UDP true -> ok.
+	tTrue := true
+	fFalse := false
+	if err := svc.UpdateNodeReachability("n-reach", "inst_reach", &tTrue, &tTrue, now.Add(time.Second)); err != nil {
+		t.Fatalf("UpdateNodeReachability: %v", err)
+	}
+	// If WG handshake fails/stalls on heartbeat -> status degrades to warning.
+	hbWarn, err := svc.HeartbeatNode("n-reach", proto.NodeHeartbeatRequest{
+		InstanceID:    "inst_reach",
+		WGHandshakeOK: &fFalse,
+	}, adminCreds("inst_reach"), now.Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("HeartbeatNode warn: %v", err)
+	}
+	if hbWarn.Reachability == nil || hbWarn.Reachability.Status != "warning" {
+		t.Fatalf("expected warning when WGHandshakeOK=false, got %+v", hbWarn.Reachability)
+	}
+
+	// Relay node itself can kick tunnel using its X-Node-Token (wrong token rejected).
+	if err := svc.ReleaseTunnelWithNodeToken(allocResp.Tunnel.ID, NodeCreds{NodeToken: "wrong"}, ""); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for wrong node token, got %v", err)
+	}
+	if err := svc.ReleaseTunnelWithNodeToken(allocResp.Tunnel.ID, NodeCreds{NodeToken: "ntk_reach_secret"}, ""); err != nil {
+		t.Fatalf("expected ReleaseTunnelWithNodeToken to succeed, got %v", err)
+	}
+}
+
+func TestDuplicateNodeAndConflictRules(t *testing.T) {
+	st, _ := store.NewJSONStore("")
+	svc := New(st, DefaultConfig())
+	now := time.Date(2026, 12, 2, 6, 0, 0, 0, time.UTC)
+
+	alice := auth.Actor{Authenticated: true, Username: "alice"}
+	charlie := auth.Actor{Authenticated: true, Username: "charlie"}
+
+	kp1, _ := wgkey.GenerateKeyPair()
+	kp2, _ := wgkey.GenerateKeyPair()
+
+	// Alice registers node "b".
+	_, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID: "b", InstanceID: "inst_a1", Name: "Node B", Region: "HK",
+		PublicIP: "1.95.127.5", WGPort: 51820, WGPublicKey: kp1.PublicKey,
+		TunnelCIDR: "10.66.0.0/24", PortRangeStart: 20000, PortRangeEnd: 20010, MaxTunnels: 5, NodeToken: "ntk_a",
+	}, NodeCreds{Actor: alice, InstanceID: "inst_a1"}, now)
+	if err != nil {
+		t.Fatalf("Alice RegisterNode b: %v", err)
+	}
+
+	// Charlie trying to register node "b" is rejected (403 Forbidden).
+	if _, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID: "b", InstanceID: "inst_c1", Name: "Charlie B", Region: "HK",
+		PublicIP: "1.95.127.9", WGPort: 51820, WGPublicKey: kp2.PublicKey,
+		TunnelCIDR: "10.67.0.0/24", PortRangeStart: 20100, PortRangeEnd: 20110, MaxTunnels: 5, NodeToken: "ntk_c",
+	}, NodeCreds{Actor: charlie, InstanceID: "inst_c1"}, now); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden when Charlie tries registering Alice's node_id b, got %v", err)
+	}
+
+	// Charlie trying to register a DIFFERENT node_id "b-copy" pointing to Alice's same IP:WGPort or WGPublicKey -> 409 Conflict.
+	if _, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID: "b-copy", InstanceID: "inst_c2", Name: "Copy B", Region: "HK",
+		PublicIP: "1.95.127.5", WGPort: 51820, WGPublicKey: kp2.PublicKey,
+		TunnelCIDR: "10.67.0.0/24", PortRangeStart: 20100, PortRangeEnd: 20110, MaxTunnels: 5, NodeToken: "ntk_c2",
+	}, NodeCreds{Actor: charlie, InstanceID: "inst_c2"}, now); !errors.Is(err, ErrNodeConflict) {
+		t.Fatalf("expected ErrNodeConflict for duplicate IP:WGPort, got %v", err)
+	}
+	if _, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID: "b-copy", InstanceID: "inst_c3", Name: "Copy Key", Region: "HK",
+		PublicIP: "1.95.127.9", WGPort: 51820, WGPublicKey: kp1.PublicKey,
+		TunnelCIDR: "10.67.0.0/24", PortRangeStart: 20100, PortRangeEnd: 20110, MaxTunnels: 5, NodeToken: "ntk_c3",
+	}, NodeCreds{Actor: charlie, InstanceID: "inst_c3"}, now); !errors.Is(err, ErrNodeConflict) {
+		t.Fatalf("expected ErrNodeConflict for duplicate WGPublicKey, got %v", err)
+	}
+
+	// Same host IP with a DIFFERENT WG port + key (multi-instance) is allowed!
+	if _, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID: "b-inst2", InstanceID: "inst_a2", Name: "Node B Inst2", Region: "HK",
+		PublicIP: "1.95.127.5", WGPort: 51821, WGPublicKey: kp2.PublicKey,
+		TunnelCIDR: "10.68.0.0/24", PortRangeStart: 20200, PortRangeEnd: 20210, MaxTunnels: 5, NodeToken: "ntk_a2",
+	}, NodeCreds{Actor: alice, InstanceID: "inst_a2"}, now); err != nil {
+		t.Fatalf("expected separate WGPort/key multi-instance on same IP to succeed, got %v", err)
+	}
+}
+
+func TestAllocatorEventSinkLifecycle(t *testing.T) {
+	st, _ := store.NewJSONStore("")
+	svc := New(st, DefaultConfig())
+	now := time.Date(2026, 12, 2, 7, 0, 0, 0, time.UTC)
+
+	var got []NodeEvent
+	svc.SetEventSink(func(ev NodeEvent) {
+		got = append(got, ev)
+	})
+
+	nodeKP, _ := wgkey.GenerateKeyPair()
+	_, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID: "n-ev", InstanceID: "inst_ev", Name: "Event Node", Region: "HK",
+		PublicIP: "1.95.127.10", WGPort: 51820, WGPublicKey: nodeKP.PublicKey,
+		TunnelCIDR: "10.66.0.0/24", PortRangeStart: 20000, PortRangeEnd: 20010, MaxTunnels: 5,
+	}, adminCreds("inst_ev"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cKP, _ := wgkey.GenerateKeyPair()
+	alloc, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "n-ev", GameID: "dst", ShardCount: 1, ClientPublicKey: cKP.PublicKey,
+	}, auth.Actor{}, "9.9.9.9", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Type != EventSync || got[0].Snapshot == nil || len(got[0].Snapshot.Tunnels) != 1 {
+		t.Fatalf("expected EventSync with 1 tunnel, got %+v", got)
+	}
+
+	if err := svc.ReleaseTunnelWithNodeTokenAt(alloc.Tunnel.ID, adminCreds(""), "", now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[1].Type != EventTunnelStopped || got[1].TunnelID != alloc.Tunnel.ID {
+		t.Fatalf("expected EventTunnelStopped, got %+v", got)
+	}
+
+	if _, err := svc.ResetNodeTraffic("n-ev", adminCreds(""), now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got[2].Type != EventTrafficReset || got[2].TrafficResetSeq != 1 {
+		t.Fatalf("expected EventTrafficReset seq 1, got %+v", got)
+	}
+
+	if _, err := svc.DeleteNode("n-ev", adminCreds(""), true, now.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 4 || got[3].Type != EventNodeReleased || got[3].InstanceID != "inst_ev" {
+		t.Fatalf("expected EventNodeReleased, got %+v", got)
+	}
+
+	if err := svc.RevokeNode("n-ev", "expired"); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 5 || got[4].Type != EventNodeRevoked {
+		t.Fatalf("expected EventNodeRevoked, got %+v", got)
+	}
+}

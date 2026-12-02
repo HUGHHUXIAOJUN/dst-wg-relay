@@ -9,8 +9,10 @@ package probe
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/netip"
 	"os/exec"
@@ -140,4 +142,40 @@ func ServeHTTPPing(ctx context.Context, listenAddr, nodeID string, logger *slog.
 		return err
 	}
 	return nil
+}
+
+// StartUDPEcho binds a lightweight stateless UDP responder on listenAddr answering
+// "DWRPROBE:<nonce>" packets with "DWRPONG:<nonce>" for cloud security-group reachability checks.
+func StartUDPEcho(ctx context.Context, listenAddr string, logger *slog.Logger) (io.Closer, uint16, error) {
+	pc, err := net.ListenPacket("udp4", listenAddr)
+	if err != nil {
+		return nil, 0, err
+	}
+	var port uint16
+	if ua, ok := pc.LocalAddr().(*net.UDPAddr); ok && ua.Port > 0 && ua.Port <= 65535 {
+		port = uint16(ua.Port)
+	}
+	if logger != nil {
+		logger.Info("relay udp reachability probe listening", "addr", pc.LocalAddr().String(), "port", port)
+	}
+
+	go func() {
+		<-ctx.Done()
+		_ = pc.Close()
+	}()
+	go func() {
+		buf := make([]byte, 256)
+		for {
+			n, remoteAddr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			nonce, ok := strings.CutPrefix(string(buf[:n]), "DWRPROBE:")
+			if !ok || len(nonce) == 0 || len(nonce) > 64 {
+				continue
+			}
+			_, _ = pc.WriteTo([]byte("DWRPONG:"+nonce), remoteAddr)
+		}
+	}()
+	return pc, port, nil
 }

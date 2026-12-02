@@ -2,9 +2,13 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +17,7 @@ import (
 	"dst-wg-relay/internal/control/store"
 	"dst-wg-relay/internal/pkg/gamespec"
 	"dst-wg-relay/internal/pkg/proto"
+	"dst-wg-relay/internal/pkg/pushrpc"
 	"dst-wg-relay/internal/pkg/wgkey"
 )
 
@@ -318,5 +323,235 @@ func TestPerNodeGamesAndTrafficResetHTTP(t *testing.T) {
 	_ = admResetResp.Body.Close()
 	if rOut.Action != "reset_scheduled" || rOut.TrafficResetSeq != 1 {
 		t.Fatalf("unexpected reset HTTP payload: %+v", rOut)
+	}
+}
+
+func TestReachabilityProbeAndNodeTokenTunnelKickHTTP(t *testing.T) {
+	// Real local HTTP /ping server + UDP echo server on loopback to exercise DefaultNodeReachabilityProbe.
+	pingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer pingSrv.Close()
+
+	st, _ := store.NewJSONStore("")
+	now := time.Date(2026, 12, 2, 5, 0, 0, 0, time.UTC)
+	alloc := allocator.New(st, allocator.DefaultConfig())
+	srv := New(alloc, Options{
+		AdminToken:              "admin-sec",
+		EnableReachabilityProbe: true,
+		NowFn:                   func() time.Time { return now },
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Note: 203.0.113.10 with loopback ProbeURL makes DefaultNodeReachabilityProbe hit 127.0.0.1 for UDP too.
+	pc, err := netListenLoopbackUDP(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+
+	kp, _ := wgkey.GenerateKeyPair()
+	regBody, _ := json.Marshal(proto.NodeRegisterRequest{
+		NodeID:         "reach-http",
+		InstanceID:     "inst_rh",
+		Name:           "Reach HTTP",
+		Region:         "Local",
+		PublicIP:       "203.0.113.10",
+		WGPort:         51820,
+		WGPublicKey:    kp.PublicKey,
+		TunnelCIDR:     "10.66.0.0/24",
+		PortRangeStart: 1000,
+		PortRangeEnd:   max(pc.port, 20020),
+		MaxTunnels:     5,
+		NodeToken:      "ntk_rh_sec",
+		ProbeURL:       pingSrv.URL,
+		UDPProbePort:   pc.port,
+	})
+	regReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/nodes/register", bytes.NewReader(regBody))
+	regReq.Header.Set("Content-Type", "application/json")
+	regReq.Header.Set("Authorization", "Bearer admin-sec")
+	regResp, err := http.DefaultClient.Do(regReq)
+	if err != nil || regResp.StatusCode != http.StatusOK {
+		t.Fatalf("register failed: %v", err)
+	}
+	_ = regResp.Body.Close()
+
+	// Poll briefly for background reachability probe result.
+	var okNode bool
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		listResp, err := http.Get(ts.URL + "/api/v1/nodes")
+		if err == nil {
+			var out struct {
+				Nodes []proto.NodePublicView `json:"nodes"`
+			}
+			_ = json.NewDecoder(listResp.Body).Decode(&out)
+			_ = listResp.Body.Close()
+			if len(out.Nodes) == 1 && out.Nodes[0].Reachability != nil &&
+				out.Nodes[0].Reachability.TCPProbeOK != nil && *out.Nodes[0].Reachability.TCPProbeOK &&
+				out.Nodes[0].Reachability.UDPPortOK != nil && *out.Nodes[0].Reachability.UDPPortOK {
+				okNode = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !okNode {
+		t.Fatalf("expected reachability TCP+UDP probe to become true asynchronously")
+	}
+
+	// Allocate tunnel and kick via X-Node-Token.
+	cKP, _ := wgkey.GenerateKeyPair()
+	allocBody, _ := json.Marshal(proto.AllocateTunnelRequest{UserID: "u1", NodeID: "reach-http", GameID: "dst", ClientPublicKey: cKP.PublicKey})
+	allocResp, err := http.Post(ts.URL+"/api/v1/tunnels/allocate", "application/json", bytes.NewReader(allocBody))
+	if err != nil || allocResp.StatusCode != http.StatusOK {
+		t.Fatalf("allocate failed: %v", err)
+	}
+	var aOut proto.AllocateTunnelResponse
+	_ = json.NewDecoder(allocResp.Body).Decode(&aOut)
+	_ = allocResp.Body.Close()
+
+	kickReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/tunnels/"+aOut.Tunnel.ID, nil)
+	kickReq.Header.Set("X-Node-Token", "ntk_rh_sec")
+	kickResp, err := http.DefaultClient.Do(kickReq)
+	if err != nil || kickResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 kicking tunnel with X-Node-Token, err=%v resp=%v", err, kickResp)
+	}
+	_ = kickResp.Body.Close()
+}
+
+type loopbackUDPResponder struct {
+	pc   net.PacketConn
+	port uint16
+}
+
+func (l *loopbackUDPResponder) Close() error {
+	return l.pc.Close()
+}
+
+func netListenLoopbackUDP(t *testing.T) (*loopbackUDPResponder, error) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	port := uint16(pc.LocalAddr().(*net.UDPAddr).Port)
+	go func() {
+		buf := make([]byte, 256)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			msg := string(buf[:n])
+			if nonce, ok := strings.CutPrefix(msg, "DWRPROBE:"); ok {
+				_, _ = pc.WriteTo([]byte("DWRPONG:"+nonce), addr)
+			}
+		}
+	}()
+	return &loopbackUDPResponder{pc: pc, port: port}, nil
+}
+
+func TestGRPCActivePushHTTP2EndToEnd(t *testing.T) {
+	st, err := store.NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	alloc := allocator.New(st, allocator.DefaultConfig())
+	srv := New(alloc, Options{AdminToken: "adm", NowFn: func() time.Time { return now }})
+
+	grpcSrv := srv.NewGRPCServer()
+	defer grpcSrv.Stop()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := &http.Server{Handler: srv.HTTPAndGRPCHandler(grpcSrv)}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer httpSrv.Close()
+
+	baseURL := "http://" + ln.Addr().String()
+	nodeKP, _ := wgkey.GenerateKeyPair()
+	regBody, _ := json.Marshal(proto.NodeRegisterRequest{
+		NodeID: "push-node", InstanceID: "inst_push", Name: "Push Node", Region: "HK",
+		PublicIP: "1.95.127.88", WGPort: 51820, WGPublicKey: nodeKP.PublicKey,
+		TunnelCIDR: "10.66.0.0/24", PortRangeStart: 20000, PortRangeEnd: 20010, MaxTunnels: 5, NodeToken: "ntk_push",
+	})
+	regReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/nodes/register", bytes.NewReader(regBody))
+	regReq.Header.Set("Content-Type", "application/json")
+	regReq.Header.Set("Authorization", "Bearer adm")
+	regResp, err := http.DefaultClient.Do(regReq)
+	if err != nil || regResp.StatusCode != http.StatusOK {
+		t.Fatalf("register via h2c HTTP endpoint failed: err=%v resp=%v", err, regResp)
+	}
+	_ = regResp.Body.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	events := make(chan pushrpc.NodePushEvent, 8)
+	streamDone := make(chan error, 1)
+	go func() {
+		streamDone <- pushrpc.RunStream(ctx, pushrpc.SubscribeConfig{
+			ControlURL: baseURL,
+			NodeID:     "push-node",
+			InstanceID: "inst_push",
+			NodeToken:  "ntk_push",
+		}, func(ev pushrpc.NodePushEvent) error {
+			events <- ev
+			return nil
+		})
+	}()
+
+	// Expect initial EventSync on connect.
+	ev0 := <-events
+	if ev0.Type != pushrpc.EventSync {
+		t.Fatalf("expected initial sync event, got %+v", ev0)
+	}
+
+	// Allocate tunnel via HTTP -> instant gRPC EventSync!
+	cKP, _ := wgkey.GenerateKeyPair()
+	allocBody, _ := json.Marshal(proto.AllocateTunnelRequest{UserID: "u1", NodeID: "push-node", GameID: "dst", ClientPublicKey: cKP.PublicKey})
+	aResp, err := http.Post(baseURL+"/api/v1/tunnels/allocate", "application/json", bytes.NewReader(allocBody))
+	if err != nil || aResp.StatusCode != http.StatusOK {
+		t.Fatalf("allocate failed: err=%v", err)
+	}
+	var aOut proto.AllocateTunnelResponse
+	_ = json.NewDecoder(aResp.Body).Decode(&aOut)
+	_ = aResp.Body.Close()
+
+	ev1 := <-events
+	if ev1.Type != pushrpc.EventSync || ev1.Snapshot == nil || len(ev1.Snapshot.Tunnels) != 1 {
+		t.Fatalf("expected instant EventSync with 1 tunnel, got %+v", ev1)
+	}
+
+	// Explicit node release via HTTP -> instant EventNodeReleased + stream exit; re-subscribing yields ErrInstanceReleased.
+	delReq, _ := http.NewRequest(http.MethodDelete, baseURL+"/api/v1/nodes/push-node", nil)
+	delReq.Header.Set("Authorization", "Bearer adm")
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil || delResp.StatusCode != http.StatusOK {
+		t.Fatalf("delete node failed: %v", err)
+	}
+	_ = delResp.Body.Close()
+
+	ev2 := <-events
+	if ev2.Type != pushrpc.EventNodeReleased {
+		t.Fatalf("expected EventNodeReleased, got %+v", ev2)
+	}
+	<-streamDone
+
+	if err := pushrpc.RunStream(ctx, pushrpc.SubscribeConfig{
+		ControlURL: baseURL,
+		NodeID:     "push-node",
+		InstanceID: "inst_push",
+		NodeToken:  "ntk_push",
+	}, nil); !errors.Is(err, pushrpc.ErrInstanceReleased) {
+		t.Fatalf("expected ErrInstanceReleased after release, got %v", err)
 	}
 }

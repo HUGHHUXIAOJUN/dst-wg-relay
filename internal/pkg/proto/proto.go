@@ -70,6 +70,38 @@ type NodeTrafficStats struct {
 	UpdatedAt    time.Time `json:"updated_at,omitempty"`
 }
 
+// NodeReachability summarizes simple external and WireGuard handshake port checks
+// so admins and players can spot blocked cloud security groups quickly.
+type NodeReachability struct {
+	Status        string    `json:"status,omitempty"`          // "ok", "warning", "unknown"
+	Summary       string    `json:"summary,omitempty"`         // Short Chinese human-readable summary
+	TCPProbeOK    *bool     `json:"tcp_probe_ok,omitempty"`    // Control -> node probe_url HTTP check
+	UDPPortOK     *bool     `json:"udp_port_ok,omitempty"`     // Control -> node udp_probe_port echo check
+	WGHandshakeOK *bool     `json:"wg_handshake_ok,omitempty"` // True once WG handshake seen; false if tunnels stall
+	CheckedAt     time.Time `json:"checked_at,omitempty"`
+}
+
+// Clone deep-copies optional pointer fields on NodeReachability.
+func (r *NodeReachability) Clone() *NodeReachability {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	if r.TCPProbeOK != nil {
+		v := *r.TCPProbeOK
+		cp.TCPProbeOK = &v
+	}
+	if r.UDPPortOK != nil {
+		v := *r.UDPPortOK
+		cp.UDPPortOK = &v
+	}
+	if r.WGHandshakeOK != nil {
+		v := *r.WGHandshakeOK
+		cp.WGHandshakeOK = &v
+	}
+	return &cp
+}
+
 // NodeRegisterRequest is sent by relay-agent when registering or updating a relay node.
 type NodeRegisterRequest struct {
 	NodeID                   string          `json:"node_id"`
@@ -96,6 +128,9 @@ type NodeRegisterRequest struct {
 	// ProbeURL is an optional HTTP/HTTPS endpoint exposed on the relay node itself
 	// (e.g. https://hk1.example.com/ping) so browsers can measure User -> Relay TCP RTT directly.
 	ProbeURL string `json:"probe_url,omitempty"`
+	// UDPProbePort is an optional UDP echo port inside [PortRangeStart, PortRangeEnd]
+	// used by Control Plane to verify cloud security group UDP ingress reachability.
+	UDPProbePort uint16 `json:"udp_probe_port,omitempty"`
 }
 
 // Validate checks node registration parameters before persistence.
@@ -153,6 +188,8 @@ type NodeRecord struct {
 	OwnerUsername            string            `json:"owner_username,omitempty"`
 	NodeToken                string            `json:"node_token,omitempty"`
 	ProbeURL                 string            `json:"probe_url,omitempty"`
+	UDPProbePort             uint16            `json:"udp_probe_port,omitempty"`
+	Reachability             *NodeReachability `json:"reachability,omitempty"`
 	ActiveTunnels            int               `json:"active_tunnels"`
 	Online                   bool              `json:"online"`
 	Status                   string            `json:"status,omitempty"`
@@ -176,6 +213,9 @@ func (n NodeRecord) Clone() NodeRecord {
 	if n.TrafficStats != nil {
 		cp := *n.TrafficStats
 		n.TrafficStats = &cp
+	}
+	if n.Reachability != nil {
+		n.Reachability = n.Reachability.Clone()
 	}
 	if n.TrafficResetRequestedAt != nil {
 		ts := *n.TrafficResetRequestedAt
@@ -205,6 +245,7 @@ type NodePublicView struct {
 	OwnerUsername            string            `json:"owner_username,omitempty"`
 	CanManage                bool              `json:"can_manage,omitempty"`
 	ProbeURL                 string            `json:"probe_url,omitempty"`
+	Reachability             *NodeReachability `json:"reachability,omitempty"`
 	ActiveTunnels            int               `json:"active_tunnels"`
 	Online                   bool              `json:"online"`
 	Status                   string            `json:"status,omitempty"`
@@ -227,6 +268,7 @@ type NodeHeartbeatRequest struct {
 	ActivePeers            int               `json:"active_peers"`
 	StaleTunnelIDs         []string          `json:"stale_tunnel_ids,omitempty"`
 	TunnelLatencies        map[string]int    `json:"tunnel_latencies,omitempty"`
+	WGHandshakeOK          *bool             `json:"wg_handshake_ok,omitempty"`
 	Traffic                *NodeTrafficStats `json:"traffic,omitempty"`
 	TrafficExceeded        bool              `json:"traffic_exceeded,omitempty"`
 	AppliedTrafficResetSeq uint64            `json:"applied_traffic_reset_seq,omitempty"`

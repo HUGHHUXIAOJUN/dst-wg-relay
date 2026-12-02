@@ -412,6 +412,50 @@ function nodeStatusBadge(node: RelayNode): { label: string; cls: string } {
   return { label: '在线', cls: 'badge-ok' }
 }
 
+function nodeReachabilityBadge(node: RelayNode): { label: string; cls: string; title: string } | null {
+  if (!node.online || node.status === 'offline') {
+    return null
+  }
+  const r = node.reachability
+  const browserBlocked = Boolean(node.probe_url) && userToRelayMs.value[node.node_id] === null
+  if (r?.status === 'warning') {
+    return {
+      label: '安全组异常',
+      cls: 'badge-warn',
+      title: r.summary || '部分端口外部不可达，请检查云服务器安全组',
+    }
+  }
+  if (browserBlocked && r?.tcp_probe_ok !== true) {
+    return {
+      label: '测速端口不通',
+      cls: 'badge-warn',
+      title: r?.summary || '当前浏览器无法连通测速端口，请检查 18080/tcp 或 HTTPS 反代',
+    }
+  }
+  if (r?.status === 'ok') {
+    return {
+      label: '端口可达',
+      cls: 'badge-ok',
+      title: r.summary || '端口放行正常',
+    }
+  }
+  return {
+    label: '待检测',
+    cls: 'badge-public',
+    title: r?.summary || '等待外部安全组端口检测',
+  }
+}
+
+function formatPortCheckState(ok: boolean | undefined, pendingText: string): { label: string; cls: string } {
+  if (ok === true) {
+    return { label: '已放行', cls: 'badge-ok' }
+  }
+  if (ok === false) {
+    return { label: '不可达', cls: 'badge-off' }
+  }
+  return { label: pendingText, cls: 'badge-public' }
+}
+
 function formatBytes(bytes?: number): string {
   const b = bytes ?? 0
   if (b < 1024) return `${b} B`
@@ -527,6 +571,14 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
             {{ showCmdBuilder ? '收起接入命令与参数设置' : '展开接入命令与参数设置' }}
           </button>
         </div>
+      </div>
+
+      <div style="margin-top: 8px; font-size: 12px; color: #d1fae5; line-height: 1.6">
+        <strong>安全组 / 防火墙放行提示：</strong>
+        接入前请在云服务器安全组及系统防火墙（ufw/firewalld）放行入站端口：
+        <span class="mono">51820/udp</span>（WireGuard 隧道）、
+        <span class="mono">{{ cmdPortStart || 20000 }}-{{ cmdPortEnd || 21000 }}/udp</span>（游戏公网端口池）、
+        <span class="mono">18080/tcp</span>（或反向代理 <span class="mono">443/tcp</span>，用于延迟探测）；并保持默认出站放行。
       </div>
 
       <div v-if="showCmdBuilder" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(52, 211, 153, 0.25)">
@@ -674,9 +726,18 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
                 </span>
               </td>
               <td>
-                <span :class="['badge', nodeStatusBadge(node).cls]">
-                  {{ nodeStatusBadge(node).label }}
-                </span>
+                <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px">
+                  <span :class="['badge', nodeStatusBadge(node).cls]">
+                    {{ nodeStatusBadge(node).label }}
+                  </span>
+                  <span
+                    v-if="nodeReachabilityBadge(node)"
+                    :class="['badge', nodeReachabilityBadge(node)!.cls]"
+                    :title="nodeReachabilityBadge(node)!.title"
+                  >
+                    {{ nodeReachabilityBadge(node)!.label }}
+                  </span>
+                </div>
               </td>
               <td style="text-align: center; width: 96px; white-space: nowrap">
                 <button
@@ -749,6 +810,30 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
               单房上限 <strong>{{ selectedNode.rate_limit_mbps || 10 }} Mbps</strong>
             </div>
             <div>你 → 节点延迟：<strong class="mono">{{ selectedNode.online ? formatUserToRelay(selectedNode.node_id) : '离线' }}</strong></div>
+            <div style="margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--panel-border)">
+              安全组与端口可达性：
+              <span
+                v-if="nodeReachabilityBadge(selectedNode)"
+                :class="['badge', nodeReachabilityBadge(selectedNode)!.cls]"
+                style="margin-left: 4px"
+              >
+                {{ nodeReachabilityBadge(selectedNode)!.label }}
+              </span>
+              <div style="font-size: 12px; color: var(--muted); margin-top: 4px">
+                {{ selectedNode.reachability?.summary || '待外部检测' }}
+              </div>
+              <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px">
+                <span :class="['badge', formatPortCheckState(selectedNode.reachability?.tcp_probe_ok, '待测').cls]">
+                  TCP测速: {{ formatPortCheckState(selectedNode.reachability?.tcp_probe_ok, '待测').label }}
+                </span>
+                <span :class="['badge', formatPortCheckState(selectedNode.reachability?.udp_port_ok, '未测').cls]">
+                  UDP端口池: {{ formatPortCheckState(selectedNode.reachability?.udp_port_ok, '未测').label }}
+                </span>
+                <span :class="['badge', formatPortCheckState(selectedNode.reachability?.wg_handshake_ok, '待首房').cls]">
+                  WG握手(51820/udp): {{ formatPortCheckState(selectedNode.reachability?.wg_handshake_ok, '待首房').label }}
+                </span>
+              </div>
+            </div>
           </div>
 
           <div class="detail-box">
@@ -917,8 +1002,11 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
         </label>
         <label style="display: block; font-size: 13px; margin-bottom: 14px">
           密码 / Admin Token
-          <input v-model="authPassword" type="password" class="input" placeholder="至少 6 位密码，管理员填 admin-token" @keyup.enter="submitAuth" />
+          <input v-model="authPassword" type="password" class="input" placeholder="6~128位且含字母/数字/符号至少两种；管理员填 admin-token" @keyup.enter="submitAuth" />
         </label>
+        <p style="font-size: 11px; color: var(--muted); margin: -6px 0 12px; line-height: 1.5">
+          安全提示：密码经加盐 PBKDF2 加密存储；连续输错 3 次将锁定网页登录 1 小时（不影响已运行的节点与服务端命令操作）。
+        </p>
 
         <div v-if="authError" style="color: var(--danger); font-size: 13px; margin-bottom: 12px">{{ authError }}</div>
 

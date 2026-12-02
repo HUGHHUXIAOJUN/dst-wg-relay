@@ -91,8 +91,8 @@ go test ./...
 无需 root 或真实 WireGuard 驱动即可用 `--dry-run` 跑通**控制面调度 ↔ Relay 规则生成 ↔ 客户端扫描与租约心跳**：
 
 ```bash
-# 终端 1：构建并启动控制面（默认监听 :8080，含控制台接口）
-go run ./cmd/control-server --listen :8080 --data ./data/control-state.json --admin-token dev-admin-secret
+# 终端 1：构建并启动控制面（默认 SQLite ./data/control.db，同时托管 HTTP API、控制台与 gRPC 主动推送）
+go run ./cmd/control-server --listen :8080 --data ./data/control.db --admin-token dev-admin-secret
 
 # 终端 2：以 DryRun 模式启动 Relay Agent（支持 --private 注册私有节点）
 go run ./cmd/relay-agent run \
@@ -122,8 +122,10 @@ host-client status
 sudo relay-agent service install --control https://ctrl.example.com --enroll-token <TOKEN> --node-id hk-1 --public-ip <IP>
 host-client service install --control https://ctrl.example.com --cluster-dir "<存档路径>"
 
-# 常用启停 / 重启 / 关闭自启（网页点击“释放节点”时会自动清空代理规则并关闭开机自启）
+# 常用启停 / 重启 / 踢房间 / 释放节点（网页点击“释放节点”也会自动停用代理并关闭开机自启）
 relay-agent service start | stop | restart | uninstall
+relay-agent kick <tunnel_id>            # 踢掉指定房间（也支持 --all 踢掉本节点全部房间）
+relay-agent release                     # 从控制面释放当前节点、踢掉全部房间、停止并取消开机自启
 host-client stop
 ```
 

@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -43,6 +47,12 @@ func main() {
 			return
 		case "restart":
 			handleRestartCmd(args[1:])
+			return
+		case "release":
+			handleReleaseCmd(args[1:])
+			return
+		case "kick":
+			handleKickCmd(args[1:])
 			return
 		case "service":
 			handleServiceCmd(args[1:])
@@ -81,12 +91,17 @@ func runAgent(args []string) {
 	portEnd := fs.Uint("port-end", 21000, "Last allocatable public UDP port")
 	maxTunnels := fs.Int("max-tunnels", 100, "Maximum concurrent tunnels on this node")
 	rateMbps := fs.Int("rate-mbps", 10, "Per-tunnel bandwidth cap in Mbps (0 disables tc)")
+	peerUDPPPS := fs.Int("peer-udp-pps", 5000, "Per-peer outbound UDP packets/sec cap (inbound allows 2x; 0 disables flood guard)")
+	peerUDPBurst := fs.Int("peer-udp-burst", 2000, "Per-peer outbound UDP burst packets before rate limit drops (inbound allows 2x)")
 	isPrivate := fs.Bool("private", false, "Register as a private node (visible only to its owner)")
 	enableDNS := fs.Bool("dns-proxy", false, "Start relay whitelist DNS proxy on <server_wg_ip>:53")
 	dnsListen := fs.String("dns-listen", "", "Override DNS listen address (default <server_wg_ip>:53)")
 	upstreamDNS := fs.String("upstream-dns", "1.1.1.1:53", "Upstream recursive DNS server")
 	probeListen := fs.String("probe-listen", envOr("DWR_PROBE_LISTEN", ":18080"), "HTTP /ping listen addr for browser TCP RTT probes (empty disables)")
 	probeURL := fs.String("probe-url", envOr("DWR_PROBE_URL", ""), "Public HTTP/HTTPS /ping URL advertised to web portal")
+	udpProbe := fs.Bool("udp-probe", true, "Listen on port-end (when port-end > port-start) for Control Plane UDP security-group reachability probes")
+	grpcPush := fs.Bool("grpc-push", true, "Subscribe to Control Plane gRPC stream for millisecond-level tunnel/node updates")
+	grpcAddr := fs.String("grpc-addr", envOr("DWR_GRPC_ADDR", ""), "Optional explicit gRPC push target host:port (defaults to --control host/port)")
 	syncInterval := fs.Duration("sync-interval", 5*time.Second, "Reconciliation polling interval")
 	idleTimeoutFlag := fs.String("idle-timeout", envOr("DWR_IDLE_TIMEOUT", "never"), "Auto-disconnect idle rooms with no data traffic (e.g. 10m, 1h, or never/0)")
 	clientOfflineTTL := fs.Duration("client-offline-ttl", 3*time.Minute, "Always-on exited/offline host-client cleanup TTL via WireGuard handshake")
@@ -197,12 +212,14 @@ func runAgent(args []string) {
 		hostProber probe.HostProber
 	)
 	nftCfg := nft.Config{
-		TableName:   resolveNFTTable(*nftTable, instName, *wgIface),
-		PublicIface: *publicIface,
-		WGIface:     *wgIface,
-		WGPort:      uint16(*wgPort),
-		PortStart:   uint16(*portStart),
-		PortEnd:     uint16(*portEnd),
+		TableName:       resolveNFTTable(*nftTable, instName, *wgIface),
+		PublicIface:     *publicIface,
+		WGIface:         *wgIface,
+		WGPort:          uint16(*wgPort),
+		PortStart:       uint16(*portStart),
+		PortEnd:         uint16(*portEnd),
+		PeerUDPPPSLimit: *peerUDPPPS,
+		PeerUDPBurst:    *peerUDPBurst,
 	}
 	if *dryRun {
 		wgMgr = wg.NewDryRunManager(logger)
@@ -228,6 +245,30 @@ func runAgent(args []string) {
 		}
 	}
 
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	var probeUDPPort uint16
+	if *udpProbe && *portEnd > *portStart {
+		udpAddr := fmt.Sprintf(":%d", *portEnd)
+		closer, boundPort, udpErr := probe.StartUDPEcho(ctx, udpAddr, logger)
+		if udpErr != nil {
+			logger.Warn("failed to bind udp reachability probe port; disabling udp check", "addr", udpAddr, "err", udpErr)
+		} else {
+			defer closer.Close()
+			probeUDPPort = boundPort
+		}
+	}
+
+	if rtErr := identity.SaveRelayRuntime(*stateDir, appName, identity.RelayRuntime{
+		NodeID:     *nodeID,
+		ControlURL: *controlURL,
+		InstanceID: instanceID,
+		Instance:   instName,
+	}); rtErr != nil {
+		logger.Warn("save relay runtime metadata failed", "err", rtErr)
+	}
+
 	ag := agent.New(agent.Config{
 		ControlURL:  *controlURL,
 		EnrollToken: token,
@@ -250,6 +291,7 @@ func runAgent(args []string) {
 			TrafficMode:              normalizedTrafficMode,
 			MonthlyTrafficLimitBytes: limitBytes,
 			ProbeURL:                 resolvedProbeURL,
+			UDPProbePort:             probeUDPPort,
 		},
 		SyncInterval:     *syncInterval,
 		ClientOfflineTTL: *clientOfflineTTL,
@@ -262,6 +304,8 @@ func runAgent(args []string) {
 		Prober:           hostProber,
 		TrafficTracker:   trafficTracker,
 		TemplateLoader:   tmplLoader,
+		EnableGRPCPush:   *grpcPush,
+		GRPCAddr:         strings.TrimSpace(*grpcAddr),
 		OnReleased: func() {
 			if err := svcctl.DisableAutostart(serviceName); err != nil {
 				logger.Warn("failed to disable boot autostart automatically (may require root or not installed)", "service", serviceName, "err", err)
@@ -271,9 +315,6 @@ func runAgent(args []string) {
 		},
 		Logger: logger,
 	}, wgMgr, nftMgr, qosMgr)
-
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
 
 	localTok, _ := identity.RandomHex("loc_", 8)
 	if err := svcctl.StartLocalControlServer(ctx, *stateDir, appName, localTok, func() any {
@@ -359,6 +400,333 @@ func handleRestartCmd(args []string) {
 	fmt.Println("restarted service", serviceName)
 }
 
+type cliTarget struct {
+	ControlURL  string
+	NodeID      string
+	EnrollToken string
+	NodeToken   string
+	Instance    string
+	AppName     string
+	ServiceName string
+	StateDir    string
+	Running     bool
+	TunnelIDs   []string
+}
+
+func resolveRelayCLITarget(args []string, extraFlags func(*flag.FlagSet), extraValueFlags map[string]bool) (cliTarget, []string, error) {
+	valFlags := map[string]bool{
+		"instance":     true,
+		"state-dir":    true,
+		"control":      true,
+		"node-id":      true,
+		"enroll-token": true,
+		"admin-token":  true,
+	}
+	for k, v := range extraValueFlags {
+		valFlags[k] = v
+	}
+	flagArgs, posArgs := splitFlagsAndPositionals(args, valFlags)
+
+	fs := flag.NewFlagSet("cli", flag.ContinueOnError)
+	instance := fs.String("instance", envOr("DWR_INSTANCE", ""), "Optional instance name for multi-panel isolation")
+	stateDir := fs.String("state-dir", envOr("DWR_STATE_DIR", identity.DefaultStateDir()), "State directory")
+	controlFlag := fs.String("control", envOr("DWR_CONTROL_URL", ""), "Control plane base URL (defaults to running/saved node control URL)")
+	nodeIDFlag := fs.String("node-id", envOr("DWR_NODE_ID", ""), "Relay node ID (defaults to running/saved node ID)")
+	enrollFlag := fs.String("enroll-token", envOr("DWR_ENROLL_TOKEN", envOr("DWR_ADMIN_TOKEN", "")), "Optional enroll/admin token")
+	adminFlag := fs.String("admin-token", "", "Alias for --enroll-token")
+	if extraFlags != nil {
+		extraFlags(fs)
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		return cliTarget{}, nil, err
+	}
+
+	instName := sanitizeInstance(*instance)
+	appName, serviceName := resolveInstanceNames(instName)
+
+	target := cliTarget{
+		ControlURL:  strings.TrimSpace(*controlFlag),
+		NodeID:      strings.TrimSpace(*nodeIDFlag),
+		EnrollToken: strings.TrimSpace(*adminFlag),
+		Instance:    instName,
+		AppName:     appName,
+		ServiceName: serviceName,
+		StateDir:    *stateDir,
+	}
+	if target.EnrollToken == "" {
+		target.EnrollToken = strings.TrimSpace(*enrollFlag)
+	}
+
+	if payload, running, err := svcctl.QueryLocalStatus(*stateDir, appName); err == nil && running {
+		target.Running = true
+		if stMap, ok := payload["status"].(map[string]any); ok {
+			if target.ControlURL == "" {
+				if v, ok := stMap["control_url"].(string); ok {
+					target.ControlURL = strings.TrimSpace(v)
+				}
+			}
+			if target.NodeID == "" {
+				if v, ok := stMap["node_id"].(string); ok {
+					target.NodeID = strings.TrimSpace(v)
+				}
+			}
+			if rawTuns, ok := stMap["tunnels"].([]any); ok {
+				for _, item := range rawTuns {
+					if tm, ok := item.(map[string]any); ok {
+						if tid, ok := tm["id"].(string); ok && tid != "" {
+							target.TunnelIDs = append(target.TunnelIDs, tid)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if target.ControlURL == "" || target.NodeID == "" {
+		if rt, err := identity.LoadRelayRuntime(*stateDir, appName); err == nil {
+			if target.ControlURL == "" {
+				target.ControlURL = strings.TrimSpace(rt.ControlURL)
+			}
+			if target.NodeID == "" {
+				target.NodeID = strings.TrimSpace(rt.NodeID)
+			}
+		}
+	}
+
+	if target.NodeID != "" {
+		if rid, err := identity.LoadRelay(*stateDir, relayIdentityKey(instName, target.NodeID)); err == nil {
+			target.NodeToken = rid.NodeToken
+		}
+	}
+	return target, append(posArgs, fs.Args()...), nil
+}
+
+func handleReleaseCmd(args []string) {
+	target, _, err := resolveRelayCLITarget(args, nil, nil)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		fmt.Fprintf(os.Stderr, "release parse error: %v\n", err)
+		os.Exit(2)
+	}
+	if target.ControlURL == "" || target.NodeID == "" {
+		fmt.Fprintln(os.Stderr, "cannot auto-detect --control and --node-id (pass them explicitly or run from a configured relay host)")
+		os.Exit(2)
+	}
+
+	res, err := executeReleaseNode(nil, target)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "release failed: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println(res.Message)
+
+	if err := svcctl.StopLocalProcess(target.StateDir, target.AppName); err != nil {
+		_ = svcctl.ControlService(target.ServiceName, "stop")
+	}
+	if svcctl.IsAutostartEnabled(target.ServiceName) {
+		if err := svcctl.DisableAutostart(target.ServiceName); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not disable boot autostart for %s (may need sudo): %v\n", target.ServiceName, err)
+		} else {
+			fmt.Println("disabled boot autostart for", target.ServiceName)
+		}
+	}
+}
+
+func handleKickCmd(args []string) {
+	var (
+		tunnelFlag string
+		allFlag    bool
+	)
+	target, posArgs, err := resolveRelayCLITarget(args, func(fs *flag.FlagSet) {
+		fs.StringVar(&tunnelFlag, "tunnel", "", "Tunnel ID to kick")
+		fs.BoolVar(&allFlag, "all", false, "Kick all active rooms/tunnels currently hosted on this node")
+	}, map[string]bool{"tunnel": true})
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		fmt.Fprintf(os.Stderr, "kick parse error: %v\n", err)
+		os.Exit(2)
+	}
+	if target.ControlURL == "" || (allFlag && target.NodeID == "") {
+		fmt.Fprintln(os.Stderr, "cannot auto-detect --control / --node-id (pass them explicitly or start relay-agent first)")
+		os.Exit(2)
+	}
+
+	tunnelIDs := collectUniqueStrings(tunnelFlag, posArgs)
+	if !allFlag && len(tunnelIDs) == 0 {
+		if len(target.TunnelIDs) > 0 {
+			fmt.Fprintf(os.Stderr, "active tunnels on %s: %s\n", target.NodeID, strings.Join(target.TunnelIDs, ", "))
+		}
+		fmt.Fprintln(os.Stderr, "usage: relay-agent kick <tunnel_id>... | --all [--instance name]")
+		os.Exit(2)
+	}
+
+	kicked, err := executeKickTunnels(nil, target, tunnelIDs, allFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "kick failed: %v\n", err)
+		os.Exit(1)
+	}
+	if len(kicked) == 0 {
+		fmt.Printf("no active rooms/tunnels found on node %s\n", target.NodeID)
+		return
+	}
+	fmt.Printf("kicked %d tunnel(s): %s\n", len(kicked), strings.Join(kicked, ", "))
+}
+
+type releaseCLIResult struct {
+	AlreadyReleased bool
+	KickedTunnels   int
+	Message         string
+}
+
+func executeReleaseNode(client *http.Client, target cliTarget) (releaseCLIResult, error) {
+	url := fmt.Sprintf("%s/api/v1/nodes/%s", strings.TrimRight(target.ControlURL, "/"), target.NodeID)
+	status, body, err := doRelayControlRequest(client, http.MethodDelete, url, target, nil)
+	if err != nil {
+		return releaseCLIResult{}, err
+	}
+	if status == http.StatusNotFound || status == http.StatusGone {
+		return releaseCLIResult{
+			AlreadyReleased: true,
+			Message:         fmt.Sprintf("node %s already absent/released on control plane; cleaning up local agent", target.NodeID),
+		}, nil
+	}
+	if status >= 300 {
+		return releaseCLIResult{}, fmt.Errorf("control plane DELETE %s -> HTTP %d: %s", url, status, strings.TrimSpace(string(body)))
+	}
+	var resp struct {
+		DeletedNode   string `json:"deleted_node"`
+		KickedTunnels int    `json:"kicked_tunnels"`
+	}
+	_ = json.Unmarshal(body, &resp)
+	return releaseCLIResult{
+		KickedTunnels: resp.KickedTunnels,
+		Message:       fmt.Sprintf("released node %s on control plane (kicked %d room(s))", target.NodeID, resp.KickedTunnels),
+	}, nil
+}
+
+func executeKickTunnels(client *http.Client, target cliTarget, tunnelIDs []string, kickAll bool) ([]string, error) {
+	targets := append([]string(nil), tunnelIDs...)
+	if kickAll {
+		snapURL := fmt.Sprintf("%s/api/v1/nodes/%s/snapshot", strings.TrimRight(target.ControlURL, "/"), target.NodeID)
+		status, body, err := doRelayControlRequest(client, http.MethodGet, snapURL, target, nil)
+		if err != nil {
+			return nil, err
+		}
+		if status >= 300 {
+			return nil, fmt.Errorf("fetch node snapshot -> HTTP %d: %s", status, strings.TrimSpace(string(body)))
+		}
+		var snap proto.NodeSnapshotResponse
+		if err := json.Unmarshal(body, &snap); err != nil {
+			return nil, fmt.Errorf("parse snapshot response: %w", err)
+		}
+		for _, tun := range snap.Tunnels {
+			if tun.ID != "" {
+				targets = append(targets, tun.ID)
+			}
+		}
+		targets = collectUniqueStrings("", targets)
+	}
+
+	kicked := make([]string, 0, len(targets))
+	for _, tid := range targets {
+		delURL := fmt.Sprintf("%s/api/v1/tunnels/%s", strings.TrimRight(target.ControlURL, "/"), tid)
+		status, body, err := doRelayControlRequest(client, http.MethodDelete, delURL, target, nil)
+		if err != nil {
+			return kicked, err
+		}
+		if status >= 300 {
+			return kicked, fmt.Errorf("kick tunnel %s -> HTTP %d: %s", tid, status, strings.TrimSpace(string(body)))
+		}
+		kicked = append(kicked, tid)
+	}
+	return kicked, nil
+}
+
+func doRelayControlRequest(client *http.Client, method, url string, target cliTarget, reqBody any) (int, []byte, error) {
+	if client == nil {
+		client = &http.Client{Timeout: 8 * time.Second}
+	}
+	var bodyReader io.Reader
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return 0, nil, err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, url, bodyReader)
+	if err != nil {
+		return 0, nil, err
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if target.EnrollToken != "" {
+		req.Header.Set("Authorization", "Bearer "+target.EnrollToken)
+	}
+	if target.NodeToken != "" {
+		req.Header.Set("X-Node-Token", target.NodeToken)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return resp.StatusCode, raw, nil
+}
+
+func splitFlagsAndPositionals(args []string, valueFlags map[string]bool) (flagArgs, posArgs []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			posArgs = append(posArgs, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			name := strings.TrimLeft(a, "-")
+			hasEq := false
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				name = name[:eq]
+				hasEq = true
+			}
+			flagArgs = append(flagArgs, a)
+			if !hasEq && valueFlags[name] && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+			continue
+		}
+		posArgs = append(posArgs, a)
+	}
+	return flagArgs, posArgs
+}
+
+func collectUniqueStrings(first string, rest []string) []string {
+	var out []string
+	seen := make(map[string]struct{}, 1+len(rest))
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	add(first)
+	for _, r := range rest {
+		add(r)
+	}
+	return out
+}
+
 func handleServiceCmd(args []string) {
 	if len(args) == 0 {
 		printUsage()
@@ -423,6 +791,10 @@ func printUsage() {
   relay-agent [run] [flags]             Start relay agent (supports --private, --enroll-token, --instance, etc.)
   relay-agent status [--instance name]  Show live running status and autostart state
   relay-agent stop | restart [--instance name]
+  relay-agent release [--instance name] [--control URL --node-id ID --enroll-token TOKEN]
+                                        Release node on control plane, kick all rooms, stop agent & disable autostart
+  relay-agent kick <tunnel_id>... | --all [--instance name] [--control URL --node-id ID]
+                                        Kick specified room(s) or all rooms hosted by this node
   relay-agent service install [flags]   Install systemd (Linux) or Run autostart (Windows)
   relay-agent service start|stop|restart|uninstall|status [--instance name]
 `)

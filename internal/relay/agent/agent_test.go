@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,10 +15,14 @@ import (
 	"time"
 
 	"dst-wg-relay/internal/pkg/proto"
+	"dst-wg-relay/internal/pkg/pushrpc"
 	"dst-wg-relay/internal/relay/nft"
 	"dst-wg-relay/internal/relay/qos"
 	"dst-wg-relay/internal/relay/traffic"
 	"dst-wg-relay/internal/relay/wg"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 func TestResolveRegionAutoAndManual(t *testing.T) {
@@ -252,5 +257,140 @@ func TestAgentTrafficLimitCutOffAndControlReset(t *testing.T) {
 	defer mu.Unlock()
 	if appliedSeqFromAgent != 1 || lastExceeded {
 		t.Fatalf("expected agent to ack reset_seq=1 and exceeded=false, got seq=%d exceeded=%v", appliedSeqFromAgent, lastExceeded)
+	}
+}
+
+func TestComputeWGHandshakeSignal(t *testing.T) {
+	t0 := time.Date(2026, 12, 2, 11, 0, 0, 0, time.UTC)
+	ag := New(Config{
+		Node: proto.NodeRegisterRequest{NodeID: "n1", Name: "N1", Region: "R", PublicIP: "1.2.3.4", WGPort: 51820, WGPublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", TunnelCIDR: "10.66.0.0/16", PortRangeStart: 20000, PortRangeEnd: 20100, MaxTunnels: 10},
+	}, wg.NewDryRunManager(nil), nft.NewDryRunManager(nft.Config{TableName: "t", PublicIface: "eth0", WGIface: "wg0"}, nil), qos.NewDryRunManager(nil))
+
+	if sig := ag.computeWGHandshakeSignal(nil, nil, t0); sig != nil {
+		t.Fatalf("expected nil handshake signal before any tunnel, got %v", *sig)
+	}
+
+	tuns := []proto.TunnelLease{{ID: "t1", ClientPublicKey: "pk1", CreatedAt: t0}}
+	// Before 25s threshold -> still nil.
+	if sig := ag.computeWGHandshakeSignal(tuns, map[string]wg.PeerStats{"pk1": {}}, t0.Add(10*time.Second)); sig != nil {
+		t.Fatalf("expected nil before threshold, got %v", *sig)
+	}
+	// After 25s with zero LatestHandshake -> false (suspected security group block).
+	if sig := ag.computeWGHandshakeSignal(tuns, map[string]wg.PeerStats{"pk1": {}}, t0.Add(30*time.Second)); sig == nil || *sig {
+		t.Fatalf("expected false after stalled handshake threshold, got %v", sig)
+	}
+	// Once a peer handshakes, signal becomes true and stays true.
+	if sig := ag.computeWGHandshakeSignal(tuns, map[string]wg.PeerStats{"pk1": {LatestHandshake: t0.Add(31 * time.Second)}}, t0.Add(32*time.Second)); sig == nil || !*sig {
+		t.Fatalf("expected true once handshake seen, got %v", sig)
+	}
+	if sig := ag.computeWGHandshakeSignal(nil, nil, t0.Add(40*time.Second)); sig == nil || !*sig {
+		t.Fatalf("expected true sticky once verified, got %v", sig)
+	}
+}
+
+type agentTestPushHandler struct {
+	hub *pushrpc.Hub
+}
+
+func (h agentTestPushHandler) SubscribeNodeEvents(req *pushrpc.NodeSubscribeRequest, stream grpc.ServerStream) error {
+	ch, unsub := h.hub.Subscribe(req.NodeID, req.InstanceID)
+	defer unsub()
+	for {
+		select {
+		case <-stream.Context().Done():
+			return nil
+		case ev := <-ch:
+			if err := stream.SendMsg(&ev); err != nil {
+				return err
+			}
+			if ev.Type == pushrpc.EventNodeReleased {
+				return nil
+			}
+		}
+	}
+}
+
+func TestAgentGRPCPushImmediateSyncAndRelease(t *testing.T) {
+	hub := pushrpc.NewHub()
+	lis := bufconn.Listen(1024 * 1024)
+	grpcSrv := pushrpc.NewServer(agentTestPushHandler{hub: hub})
+	go func() { _ = grpcSrv.Serve(lis) }()
+	defer grpcSrv.Stop()
+
+	var tunnelPresent atomic.Bool
+	ctrlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/nodes/register":
+			_ = json.NewEncoder(w).Encode(proto.NodeRecord{NodeID: "n1", Online: true})
+		case "/api/v1/nodes/n1/heartbeat":
+			_ = json.NewEncoder(w).Encode(proto.NodeRecord{NodeID: "n1", Online: true})
+		case "/api/v1/nodes/n1/snapshot":
+			var tuns []proto.TunnelLease
+			if tunnelPresent.Load() {
+				tuns = []proto.TunnelLease{{
+					ID:              "tun_push",
+					ClientPublicKey: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+					ClientWGIP:      "10.66.0.2",
+					Ports:           []uint16{20000},
+					CreatedAt:       time.Now().UTC(),
+				}}
+			}
+			_ = json.NewEncoder(w).Encode(proto.NodeSnapshotResponse{
+				Node:    proto.NodeRecord{NodeID: "n1", Online: true},
+				Tunnels: tuns,
+			})
+		}
+	}))
+	defer ctrlSrv.Close()
+
+	var released atomic.Bool
+	ag := New(Config{
+		ControlURL:      ctrlSrv.URL,
+		EnrollToken:     "tok",
+		NodeToken:       "ntk_1",
+		Node:            proto.NodeRegisterRequest{NodeID: "n1", InstanceID: "inst_1", Name: "N1", Region: "R", PublicIP: "1.2.3.4", WGPort: 51820, WGPublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", TunnelCIDR: "10.66.0.0/16", PortRangeStart: 20000, PortRangeEnd: 20100, MaxTunnels: 10},
+		SyncInterval:    10 * time.Minute, // Long polling fallback proves gRPC push triggers instant wakeup!
+		EnableGRPCPush:  true,
+		GRPCDialOpts:    []grpc.DialOption{grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) })},
+		OnReleased:      func() { released.Store(true) },
+		ProbeListenAddr: "",
+	}, wg.NewDryRunManager(nil), nft.NewDryRunManager(nft.Config{TableName: "t", PublicIface: "eth0", WGIface: "wg0"}, nil), qos.NewDryRunManager(nil))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	runErr := make(chan error, 1)
+	go func() { runErr <- ag.Run(ctx) }()
+
+	// Wait briefly until subscriber connects, then flip tunnelPresent & push EventSync!
+	time.Sleep(120 * time.Millisecond)
+	tunnelPresent.Store(true)
+	hub.Publish(pushrpc.NodePushEvent{Type: pushrpc.EventSync, NodeID: "n1", InstanceID: "inst_1"})
+
+	deadline := time.Now().Add(2 * time.Second)
+	synced := false
+	for time.Now().Before(deadline) {
+		if ag.StatusSnapshot().ActiveTunnels == 1 {
+			synced = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !synced {
+		t.Fatalf("expected instant gRPC EventSync to reconcile ActiveTunnels=1 before 10m poll")
+	}
+
+	// Push EventNodeReleased -> agent must immediately exit cleanly and call OnReleased.
+	hub.Publish(pushrpc.NodePushEvent{Type: pushrpc.EventNodeReleased, NodeID: "n1", InstanceID: "inst_1"})
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Fatalf("expected clean exit on EventNodeReleased, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("agent did not exit promptly after EventNodeReleased push")
+	}
+	if !released.Load() {
+		t.Fatal("expected OnReleased callback on EventNodeReleased push")
 	}
 }

@@ -2,7 +2,9 @@ package probe
 
 import (
 	"context"
+	"net"
 	"testing"
+	"time"
 )
 
 func TestParsePingRTTMS(t *testing.T) {
@@ -29,5 +31,37 @@ func TestDryRunProber(t *testing.T) {
 	ms, ok := (DryRunProber{}).ProbeHostMS(context.Background(), "10.66.0.2")
 	if !ok || ms <= 0 {
 		t.Fatalf("expected positive simulated latency, got ms=%d ok=%v", ms, ok)
+	}
+}
+
+func TestStartUDPEcho(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	closer, port, err := StartUDPEcho(ctx, "127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatalf("StartUDPEcho: %v", err)
+	}
+	defer closer.Close()
+	if port == 0 {
+		t.Fatal("expected non-zero assigned UDP echo port")
+	}
+
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write([]byte("DWRPROBE:abc123")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	buf := make([]byte, 64)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if string(buf[:n]) != "DWRPONG:abc123" {
+		t.Fatalf("expected DWRPONG:abc123, got %q", string(buf[:n]))
 	}
 }

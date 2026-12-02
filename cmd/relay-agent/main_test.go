@@ -1,8 +1,15 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
+
+	"dst-wg-relay/internal/pkg/identity"
+	"dst-wg-relay/internal/pkg/proto"
 )
 
 func TestInstanceIsolationHelpers(t *testing.T) {
@@ -81,5 +88,96 @@ func TestParseIdleTimeoutAndMonthlyLimit(t *testing.T) {
 	}
 	if _, err := monthlyLimitBytesFromGB(-1); err == nil {
 		t.Fatalf("expected error for negative monthly limit")
+	}
+}
+
+func TestSplitFlagsAndResolveRuntime(t *testing.T) {
+	fArgs, pArgs := splitFlagsAndPositionals(
+		[]string{"tun_1", "--instance", "p2", "tun_2", "--all"},
+		map[string]bool{"instance": true},
+	)
+	if len(fArgs) != 3 || fArgs[0] != "--instance" || fArgs[1] != "p2" || fArgs[2] != "--all" {
+		t.Fatalf("unexpected flagArgs: %v", fArgs)
+	}
+	if len(pArgs) != 2 || pArgs[0] != "tun_1" || pArgs[1] != "tun_2" {
+		t.Fatalf("unexpected posArgs: %v", pArgs)
+	}
+
+	dir := t.TempDir()
+	appName, _ := resolveInstanceNames("p2")
+	rid, err := identity.LoadOrCreateRelay(dir, relayIdentityKey("p2", "node-p2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := identity.SaveRelayRuntime(dir, appName, identity.RelayRuntime{
+		NodeID:     "node-p2",
+		ControlURL: "https://ctrl.example.com",
+		InstanceID: "inst_2",
+		Instance:   "p2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	target, pos, err := resolveRelayCLITarget([]string{"tun_abc", "--state-dir", dir, "--instance", "p2"}, nil, nil)
+	if err != nil {
+		t.Fatalf("resolveRelayCLITarget: %v", err)
+	}
+	if target.ControlURL != "https://ctrl.example.com" || target.NodeID != "node-p2" || target.NodeToken != rid.NodeToken {
+		t.Fatalf("unexpected resolved target: %+v", target)
+	}
+	if len(pos) != 1 || pos[0] != "tun_abc" {
+		t.Fatalf("unexpected positionals: %v", pos)
+	}
+}
+
+func TestExecuteReleaseAndKickCommands(t *testing.T) {
+	var mu sync.Mutex
+	var events []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes/n1/snapshot":
+			if r.Header.Get("X-Node-Token") != "ntk_1" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(proto.NodeSnapshotResponse{
+				Tunnels: []proto.TunnelLease{{ID: "tun_a"}, {ID: "tun_b"}},
+			})
+		case r.Method == http.MethodDelete && (r.URL.Path == "/api/v1/tunnels/tun_a" || r.URL.Path == "/api/v1/tunnels/tun_b"):
+			if r.Header.Get("X-Node-Token") != "ntk_1" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			events = append(events, "kick:"+r.URL.Path)
+			_ = json.NewEncoder(w).Encode(map[string]string{"released": r.URL.Path})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/nodes/n1":
+			if r.Header.Get("X-Relay-Graceful") != "" {
+				t.Fatalf("cli release must not send X-Relay-Graceful")
+			}
+			events = append(events, "release:n1")
+			_ = json.NewEncoder(w).Encode(map[string]any{"deleted_node": "n1", "kicked_tunnels": 2})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	target := cliTarget{ControlURL: srv.URL, NodeID: "n1", NodeToken: "ntk_1"}
+	kicked, err := executeKickTunnels(srv.Client(), target, nil, true)
+	if err != nil || len(kicked) != 2 {
+		t.Fatalf("executeKickTunnels --all failed: kicked=%v err=%v", kicked, err)
+	}
+	res, err := executeReleaseNode(srv.Client(), target)
+	if err != nil || res.KickedTunnels != 2 {
+		t.Fatalf("executeReleaseNode failed: res=%+v err=%v", res, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 3 {
+		t.Fatalf("expected 3 events (2 kicks + 1 release), got %v", events)
 	}
 }

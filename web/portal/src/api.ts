@@ -39,6 +39,15 @@ export interface GameProfile {
   built_in?: boolean
 }
 
+export interface NodeReachability {
+  status?: 'ok' | 'warning' | 'unknown' | string
+  summary?: string
+  tcp_probe_ok?: boolean
+  udp_port_ok?: boolean
+  wg_handshake_ok?: boolean
+  checked_at?: string
+}
+
 export interface RelayNode {
   node_id: string
   name: string
@@ -52,6 +61,7 @@ export interface RelayNode {
   owner_username?: string
   can_manage?: boolean
   probe_url?: string
+  reachability?: NodeReachability
   active_tunnels: number
   online: boolean
   status?: string

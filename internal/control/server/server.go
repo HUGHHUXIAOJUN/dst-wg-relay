@@ -11,48 +11,84 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"dst-wg-relay/internal/control/allocator"
 	"dst-wg-relay/internal/control/auth"
 	"dst-wg-relay/internal/pkg/proto"
+	"dst-wg-relay/internal/pkg/pushrpc"
 )
 
 // Options configures the Control Plane HTTP server.
 type Options struct {
-	AdminToken string
-	Auth       *auth.Service
-	TrustProxy bool
-	StaticFS   fs.FS
-	NowFn      func() time.Time
+	AdminToken              string
+	Auth                    *auth.Service
+	TrustProxy              bool
+	StaticFS                fs.FS
+	EnableReachabilityProbe bool
+	ReachabilityProbeFn     ReachabilityProbeFn
+	ProbeInterval           time.Duration
+	NowFn                   func() time.Time
 }
 
 // Server serves HTTP endpoints for relay agents, host clients, and the web portal.
 type Server struct {
-	alloc      *allocator.Service
-	authSvc    *auth.Service
-	adminToken string
-	trustProxy bool
-	staticFS   fs.FS
-	nowFn      func() time.Time
-	mux        *http.ServeMux
+	alloc         *allocator.Service
+	authSvc       *auth.Service
+	adminToken    string
+	trustProxy    bool
+	staticFS      fs.FS
+	pushHub       *pushrpc.Hub
+	enableProbe   bool
+	probeFn       ReachabilityProbeFn
+	probeInterval time.Duration
+	probeMu       sync.Mutex
+	probeInFlight map[string]struct{}
+	nowFn         func() time.Time
+	mux           *http.ServeMux
 }
 
-// New constructs a configured HTTP handler for Control Plane APIs.
+// New constructs a configured HTTP handler for Control Plane APIs and active gRPC push.
 func New(alloc *allocator.Service, opts Options) *Server {
 	nowFn := opts.NowFn
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	s := &Server{
-		alloc:      alloc,
-		authSvc:    opts.Auth,
-		adminToken: opts.AdminToken,
-		trustProxy: opts.TrustProxy,
-		staticFS:   opts.StaticFS,
-		nowFn:      nowFn,
-		mux:        http.NewServeMux(),
+	probeFn := opts.ReachabilityProbeFn
+	if probeFn == nil && opts.EnableReachabilityProbe {
+		probeFn = DefaultNodeReachabilityProbe
 	}
+	probeInterval := opts.ProbeInterval
+	if probeInterval <= 0 {
+		probeInterval = defaultReachabilityInterval
+	}
+	s := &Server{
+		alloc:         alloc,
+		authSvc:       opts.Auth,
+		adminToken:    opts.AdminToken,
+		trustProxy:    opts.TrustProxy,
+		staticFS:      opts.StaticFS,
+		pushHub:       pushrpc.NewHub(),
+		enableProbe:   opts.EnableReachabilityProbe || opts.ReachabilityProbeFn != nil,
+		probeFn:       probeFn,
+		probeInterval: probeInterval,
+		probeInFlight: make(map[string]struct{}),
+		nowFn:         nowFn,
+		mux:           http.NewServeMux(),
+	}
+	alloc.SetEventSink(func(ev allocator.NodeEvent) {
+		s.pushHub.Publish(pushrpc.NodePushEvent{
+			Type:            ev.Type,
+			NodeID:          ev.NodeID,
+			InstanceID:      ev.InstanceID,
+			TunnelID:        ev.TunnelID,
+			TrafficResetSeq: ev.TrafficResetSeq,
+			Reason:          ev.Reason,
+			Snapshot:        ev.Snapshot,
+			SentAt:          s.nowFn().UTC(),
+		})
+	})
 	s.registerRoutes()
 	return s
 }
@@ -157,11 +193,14 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.authSvc.Login(req.Username, req.Password, s.nowFn())
 	if err != nil {
-		if errors.Is(err, auth.ErrBadCredentials) {
+		switch {
+		case errors.Is(err, auth.ErrLoginLocked):
+			writeError(w, http.StatusLocked, "account_locked", err.Error())
+		case errors.Is(err, auth.ErrBadCredentials):
 			writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
-			return
+		default:
+			writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		}
-		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -198,6 +237,7 @@ func (s *Server) handleRegisterNode(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	s.scheduleReachabilityProbe(rec, true)
 	writeJSON(w, http.StatusOK, rec)
 }
 
@@ -213,6 +253,7 @@ func (s *Server) handleHeartbeatNode(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	s.scheduleReachabilityProbe(rec, false)
 	writeJSON(w, http.StatusOK, rec)
 }
 
@@ -312,9 +353,9 @@ func (s *Server) handleHeartbeatTunnel(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleReleaseTunnel(w http.ResponseWriter, r *http.Request) {
 	tunID := r.PathValue("id")
-	actor := s.resolveActor(r)
+	creds := s.resolveNodeCreds(r)
 	ctrlTok := strings.TrimSpace(r.Header.Get("X-Tunnel-Token"))
-	if err := s.alloc.ReleaseTunnel(tunID, actor, ctrlTok); err != nil {
+	if err := s.alloc.ReleaseTunnelWithNodeTokenAt(tunID, creds, ctrlTok, s.nowFn()); err != nil {
 		writeServiceError(w, err)
 		return
 	}
@@ -328,7 +369,10 @@ func (s *Server) handleListTunnels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) resolveActor(r *http.Request) auth.Actor {
-	bearer := bearerToken(r)
+	return s.resolveBearerActor(bearerToken(r))
+}
+
+func (s *Server) resolveBearerActor(bearer string) auth.Actor {
 	if s.authSvc != nil {
 		return s.authSvc.Authenticate(bearer, s.nowFn())
 	}
@@ -457,6 +501,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "traffic_exceeded", err.Error())
 	case errors.Is(err, allocator.ErrNodeCapacityFull):
 		writeError(w, http.StatusConflict, "capacity_full", err.Error())
+	case errors.Is(err, allocator.ErrNodeConflict):
+		writeError(w, http.StatusConflict, "node_conflict", err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 	}

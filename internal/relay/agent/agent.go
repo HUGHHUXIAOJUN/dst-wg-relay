@@ -19,15 +19,21 @@ import (
 
 	"dst-wg-relay/internal/pkg/gamespec"
 	"dst-wg-relay/internal/pkg/proto"
+	"dst-wg-relay/internal/pkg/pushrpc"
 	"dst-wg-relay/internal/relay/dnsproxy"
 	"dst-wg-relay/internal/relay/nft"
 	"dst-wg-relay/internal/relay/probe"
 	"dst-wg-relay/internal/relay/qos"
 	"dst-wg-relay/internal/relay/traffic"
 	"dst-wg-relay/internal/relay/wg"
+
+	"google.golang.org/grpc"
 )
 
-const idleMinDataDeltaBytes = 512
+const (
+	idleMinDataDeltaBytes    = 512
+	wgHandshakeWarnThreshold = 25 * time.Second
+)
 
 // Config defines relay node runtime behavior and upstream Control Plane address.
 type Config struct {
@@ -48,12 +54,16 @@ type Config struct {
 	Prober            probe.HostProber
 	TrafficTracker    *traffic.Tracker
 	TemplateLoader    *TemplateLoader
+	EnableGRPCPush    bool
+	GRPCAddr          string
+	GRPCDialOpts      []grpc.DialOption
 	OnReleased        func() // Called after flushing rules when control plane returns 410 Gone
 	Logger            *slog.Logger
 }
 
 // RuntimeStatus summarizes current node health for `relay-agent status`.
 type RuntimeStatus struct {
+	ControlURL             string                  `json:"control_url,omitempty"`
 	NodeID                 string                  `json:"node_id"`
 	InstanceID             string                  `json:"instance_id"`
 	IsPrivate              bool                    `json:"is_private"`
@@ -62,6 +72,7 @@ type RuntimeStatus struct {
 	CustomTemplatesEnabled bool                    `json:"custom_templates_enabled"`
 	TrafficExceeded        bool                    `json:"traffic_exceeded"`
 	Traffic                *proto.NodeTrafficStats `json:"traffic,omitempty"`
+	WGHandshakeOK          *bool                   `json:"wg_handshake_ok,omitempty"`
 	Registered             bool                    `json:"registered"`
 	ActiveTunnels          int                     `json:"active_tunnels"`
 	Tunnels                []TunnelSummary         `json:"tunnels,omitempty"`
@@ -97,9 +108,10 @@ type Agent struct {
 	regFailures     int
 	nextRegAttempt  time.Time
 	lastProbeAt     time.Time
-	latencies       map[string]int
-	peerActivity    map[string]peerActivity
-	trafficExceeded bool
+	latencies          map[string]int
+	peerActivity       map[string]peerActivity
+	trafficExceeded    bool
+	hasSeenWGHandshake bool
 
 	statusMu sync.RWMutex
 	status   RuntimeStatus
@@ -155,6 +167,7 @@ func New(cfg Config, wgMgr wg.Manager, nftMgr nft.Manager, qosMgr qos.Manager) *
 		latencies:    make(map[string]int),
 		peerActivity: make(map[string]peerActivity),
 		status: RuntimeStatus{
+			ControlURL:             cfg.ControlURL,
 			NodeID:                 cfg.Node.NodeID,
 			InstanceID:             cfg.Node.InstanceID,
 			IsPrivate:              cfg.Node.IsPrivate,
@@ -173,6 +186,10 @@ func (a *Agent) StatusSnapshot() RuntimeStatus {
 	if a.status.Traffic != nil {
 		trCopy := *a.status.Traffic
 		cp.Traffic = &trCopy
+	}
+	if a.status.WGHandshakeOK != nil {
+		v := *a.status.WGHandshakeOK
+		cp.WGHandshakeOK = &v
 	}
 	cp.LatenciesMS = maps.Clone(a.status.LatenciesMS)
 	if len(a.status.Tunnels) > 0 {
@@ -242,6 +259,13 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	defer a.deregisterOnShutdown()
 
+	pushCtx, pushCancel := context.WithCancel(ctx)
+	defer pushCancel()
+	pushCh := make(chan pushrpc.NodePushEvent, 32)
+	if a.cfg.EnableGRPCPush {
+		go a.runGRPCSubscriber(pushCtx, pushCh)
+	}
+
 	ticker := time.NewTicker(a.cfg.SyncInterval)
 	defer ticker.Stop()
 
@@ -252,6 +276,8 @@ func (a *Agent) Run(ctx context.Context) error {
 				return nil
 			}
 			if isFatalAuthError(err) {
+				a.lastReg = false
+				a.cleanupDataPlane()
 				a.setStatusError(err.Error())
 				a.cfg.Logger.Error("node credentials rejected or revoked; stopping relay-agent", "err", err)
 				return err
@@ -263,7 +289,97 @@ func (a *Agent) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			a.cleanupDataPlane()
 			return nil
+		case ev := <-pushCh:
+			if done, exitErr := a.handlePushEvent(ctx, ev); done {
+				return exitErr
+			}
 		case <-ticker.C:
+		}
+	}
+}
+
+func (a *Agent) handlePushEvent(_ context.Context, ev pushrpc.NodePushEvent) (bool, error) {
+	switch ev.Type {
+	case pushrpc.EventNodeReleased:
+		a.handleExplicitRelease()
+		return true, nil
+	case pushrpc.EventNodeRevoked:
+		err := fmt.Errorf("control plane revoked node via gRPC push: %s", ev.Reason)
+		a.lastReg = false
+		a.cleanupDataPlane()
+		a.setStatusError(err.Error())
+		a.cfg.Logger.Error("node revoked via gRPC push; stopping relay-agent", "reason", ev.Reason)
+		return true, err
+	case pushrpc.EventNodeStopped:
+		a.cfg.Logger.Info("node stopped or evicted via gRPC push", "reason", ev.Reason)
+		a.lastReg = false
+		a.cleanupDataPlane()
+		return false, nil
+	case pushrpc.EventSync, pushrpc.EventTunnelStopped, pushrpc.EventTrafficReset:
+		a.cfg.Logger.Debug("received immediate gRPC push sync", "type", ev.Type, "tunnel_id", ev.TunnelID, "reset_seq", ev.TrafficResetSeq)
+		return false, nil
+	default:
+		return false, nil
+	}
+}
+
+func (a *Agent) runGRPCSubscriber(ctx context.Context, out chan<- pushrpc.NodePushEvent) {
+	subCfg := pushrpc.SubscribeConfig{
+		ControlURL:  a.cfg.ControlURL,
+		GRPCAddr:    a.cfg.GRPCAddr,
+		NodeID:      a.cfg.Node.NodeID,
+		InstanceID:  a.cfg.Node.InstanceID,
+		EnrollToken: a.cfg.EnrollToken,
+		NodeToken:   a.cfg.NodeToken,
+		DialOpts:    a.cfg.GRPCDialOpts,
+	}
+	for attempt := 0; ctx.Err() == nil; attempt++ {
+		err := pushrpc.RunStream(ctx, subCfg, func(ev pushrpc.NodePushEvent) error {
+			attempt = 0
+			if ev.Type == pushrpc.EventNodeReleased || ev.Type == pushrpc.EventNodeRevoked {
+				select {
+				case out <- ev:
+				case <-ctx.Done():
+				}
+				return nil
+			}
+			select {
+			case out <- ev:
+			default:
+			}
+			return nil
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, pushrpc.ErrInstanceReleased) {
+			select {
+			case out <- pushrpc.NodePushEvent{
+				Type:       pushrpc.EventNodeReleased,
+				NodeID:     a.cfg.Node.NodeID,
+				InstanceID: a.cfg.Node.InstanceID,
+			}:
+			case <-ctx.Done():
+			}
+			return
+		}
+		if errors.Is(err, pushrpc.ErrAuthRejected) {
+			select {
+			case out <- pushrpc.NodePushEvent{
+				Type:   pushrpc.EventNodeRevoked,
+				NodeID: a.cfg.Node.NodeID,
+				Reason: err.Error(),
+			}:
+			case <-ctx.Done():
+			}
+			return
+		}
+		backoff := retryBackoff(attempt + 1)
+		a.cfg.Logger.Debug("grpc push stream disconnected, reconnecting", "retry_in", backoff.String(), "err", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
 		}
 	}
 }
@@ -324,17 +440,17 @@ func (a *Agent) reconcileAt(ctx context.Context, now time.Time) error {
 			a.trafficExceeded = true
 			a.cleanupDataPlane()
 		}
-		hbResp, err := a.sendHeartbeat(ctx, 0, nil, nil, trafficPtr, true, appliedResetSeq)
+		hbResp, err := a.sendHeartbeat(ctx, 0, nil, nil, nil, trafficPtr, true, appliedResetSeq)
 		if err != nil {
 			return err
 		}
 		if a.applyTrafficResetIfNeeded(ctx, hbResp.TrafficResetSeq, now, &trafficPtr, &trafficExceeded, &appliedResetSeq) {
-			if _, err := a.sendHeartbeat(ctx, 0, nil, nil, trafficPtr, trafficExceeded, appliedResetSeq); err != nil {
+			if _, err := a.sendHeartbeat(ctx, 0, nil, nil, nil, trafficPtr, trafficExceeded, appliedResetSeq); err != nil {
 				return err
 			}
 		}
 		if trafficExceeded {
-			a.updateStatusSnapshot(nil, nil, trafficPtr, true)
+			a.updateStatusSnapshot(nil, nil, nil, trafficPtr, true)
 			return nil
 		}
 	}
@@ -353,20 +469,21 @@ func (a *Agent) reconcileAt(ctx context.Context, now time.Time) error {
 		if trafficExceeded {
 			a.trafficExceeded = true
 			a.cleanupDataPlane()
-			_, _ = a.sendHeartbeat(ctx, 0, nil, nil, trafficPtr, true, appliedResetSeq)
-			a.updateStatusSnapshot(nil, nil, trafficPtr, true)
+			_, _ = a.sendHeartbeat(ctx, 0, nil, nil, nil, trafficPtr, true, appliedResetSeq)
+			a.updateStatusSnapshot(nil, nil, nil, trafficPtr, true)
 			return nil
 		}
 	}
 
 	staleIDs := a.detectStaleTunnels(snap.Tunnels, stats, now)
 	latencies := a.measureTunnelLatencies(ctx, snap.Tunnels, staleIDs, now)
-	hbResp, err := a.sendHeartbeat(ctx, len(stats), staleIDs, latencies, trafficPtr, false, appliedResetSeq)
+	wgHandshakeOK := a.computeWGHandshakeSignal(snap.Tunnels, stats, now)
+	hbResp, err := a.sendHeartbeat(ctx, len(stats), staleIDs, latencies, wgHandshakeOK, trafficPtr, false, appliedResetSeq)
 	if err != nil {
 		return err
 	}
 	if a.applyTrafficResetIfNeeded(ctx, hbResp.TrafficResetSeq, now, &trafficPtr, &trafficExceeded, &appliedResetSeq) {
-		_, _ = a.sendHeartbeat(ctx, len(stats), nil, latencies, trafficPtr, trafficExceeded, appliedResetSeq)
+		_, _ = a.sendHeartbeat(ctx, len(stats), nil, latencies, wgHandshakeOK, trafficPtr, trafficExceeded, appliedResetSeq)
 	}
 
 	staleSet := make(map[string]struct{}, len(staleIDs))
@@ -415,7 +532,7 @@ func (a *Agent) reconcileAt(ctx context.Context, now time.Time) error {
 		return fmt.Errorf("sync qos limits: %w", err)
 	}
 
-	a.updateStatusSnapshot(summaries, latencies, trafficPtr, false)
+	a.updateStatusSnapshot(summaries, latencies, wgHandshakeOK, trafficPtr, false)
 	return nil
 }
 
@@ -467,13 +584,17 @@ func (a *Agent) syncStaticEgressCIDRs(ctx context.Context) error {
 	return a.nftMgr.SyncStaticEgressCIDRs(ctx, prefixes)
 }
 
-func (a *Agent) updateStatusSnapshot(summaries []TunnelSummary, latencies map[string]int, trafficStats *proto.NodeTrafficStats, exceeded bool) {
+func (a *Agent) updateStatusSnapshot(summaries []TunnelSummary, latencies map[string]int, wgHandshakeOK *bool, trafficStats *proto.NodeTrafficStats, exceeded bool) {
 	a.statusMu.Lock()
 	a.status.Registered = a.lastReg
 	a.status.TrafficExceeded = exceeded
 	a.status.ActiveTunnels = len(summaries)
 	a.status.Tunnels = summaries
 	a.status.LatenciesMS = maps.Clone(latencies)
+	if wgHandshakeOK != nil {
+		v := *wgHandshakeOK
+		a.status.WGHandshakeOK = &v
+	}
 	if trafficStats != nil {
 		cp := *trafficStats
 		a.status.Traffic = &cp
@@ -579,6 +700,27 @@ func (a *Agent) detectStaleTunnels(tunnels []proto.TunnelLease, stats map[string
 	return stale
 }
 
+func (a *Agent) computeWGHandshakeSignal(tunnels []proto.TunnelLease, stats map[string]wg.PeerStats, now time.Time) *bool {
+	for _, tun := range tunnels {
+		if st, ok := stats[tun.ClientPublicKey]; ok && !st.LatestHandshake.IsZero() {
+			a.hasSeenWGHandshake = true
+			v := true
+			return &v
+		}
+	}
+	if a.hasSeenWGHandshake {
+		v := true
+		return &v
+	}
+	for _, tun := range tunnels {
+		if !tun.CreatedAt.IsZero() && now.Sub(tun.CreatedAt) >= wgHandshakeWarnThreshold {
+			v := false
+			return &v
+		}
+	}
+	return nil
+}
+
 func (a *Agent) registerWithRetry(ctx context.Context) error {
 	for attempt := 0; ; attempt++ {
 		if err := a.registerNode(ctx); err == nil {
@@ -682,6 +824,7 @@ func (a *Agent) sendHeartbeat(
 	activePeers int,
 	staleIDs []string,
 	latencies map[string]int,
+	wgHandshakeOK *bool,
 	trafficStats *proto.NodeTrafficStats,
 	trafficExceeded bool,
 	appliedResetSeq uint64,
@@ -693,6 +836,7 @@ func (a *Agent) sendHeartbeat(
 		ActivePeers:            activePeers,
 		StaleTunnelIDs:         staleIDs,
 		TunnelLatencies:        latencies,
+		WGHandshakeOK:          wgHandshakeOK,
 		Traffic:                trafficStats,
 		TrafficExceeded:        trafficExceeded,
 		AppliedTrafficResetSeq: appliedResetSeq,

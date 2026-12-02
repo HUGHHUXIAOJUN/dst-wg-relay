@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"flag"
+	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -18,11 +22,14 @@ import (
 )
 
 func main() {
-	listen := flag.String("listen", envOr("DWR_LISTEN", ":8080"), "HTTP listen address")
-	dataPath := flag.String("data", envOr("DWR_DATA", "./data/control-state.json"), "JSON state file path (empty for memory-only)")
+	listen := flag.String("listen", envOr("DWR_LISTEN", ":8080"), "HTTP + HTTP/2 h2c (gRPC push) listen address")
+	grpcListen := flag.String("grpc-listen", envOr("DWR_GRPC_LISTEN", ""), "Optional dedicated TCP listen address for pure gRPC push (e.g. :9090)")
+	dataPath := flag.String("data", envOr("DWR_DATA", "./data/control.db"), "State file path (.db/.sqlite uses SQLite WAL; .json uses JSON; empty uses memory)")
+	migrateJSON := flag.String("migrate-json", envOr("DWR_MIGRATE_JSON", ""), "Optional legacy JSON file to auto-import into an empty SQLite database")
 	adminToken := flag.String("admin-token", envOr("DWR_ADMIN_TOKEN", "dev-admin-secret"), "Admin bearer token for management and official nodes")
 	webDir := flag.String("web-dir", envOr("DWR_WEB_DIR", "./web/portal/dist"), "Optional built web portal directory to serve")
 	trustProxy := flag.Bool("trust-proxy", false, "Trust X-Forwarded-For / X-Real-IP headers from reverse proxy for client IP quota")
+	reachabilityProbe := flag.Bool("reachability-probe", true, "Probe registered relay nodes externally for TCP/UDP security-group reachability")
 	leaseTTL := flag.Duration("lease-ttl", 3*time.Minute, "Tunnel lease expiration without client heartbeat")
 	nodeOfflineAfter := flag.Duration("node-offline-after", 90*time.Second, "Duration without node heartbeat before marking offline")
 	nodeEvictAfter := flag.Duration("node-evict-after", 10*time.Minute, "Duration without node heartbeat before evicting dead node and orphan tunnels (<0 disables)")
@@ -32,10 +39,13 @@ func main() {
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	st, err := store.NewJSONStore(*dataPath)
+	st, storeCloser, err := openControlStore(*dataPath, *migrateJSON, logger)
 	if err != nil {
 		logger.Error("init store failed", "err", err)
 		os.Exit(1)
+	}
+	if storeCloser != nil {
+		defer storeCloser.Close()
 	}
 
 	cfg := allocator.DefaultConfig()
@@ -56,20 +66,39 @@ func main() {
 	}
 
 	srv := server.New(alloc, server.Options{
-		AdminToken: *adminToken,
-		Auth:       authSvc,
-		TrustProxy: *trustProxy,
-		StaticFS:   staticFS,
+		AdminToken:              *adminToken,
+		Auth:                    authSvc,
+		TrustProxy:              *trustProxy,
+		StaticFS:                staticFS,
+		EnableReachabilityProbe: *reachabilityProbe,
 	})
 
+	grpcSrv := srv.NewGRPCServer()
 	httpServer := &http.Server{
 		Addr:              *listen,
-		Handler:           srv.Handler(),
+		Handler:           srv.HTTPAndGRPCHandler(grpcSrv),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	var dedicatedGRPC *net.Listener
+	if addr := strings.TrimSpace(*grpcListen); addr != "" {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			logger.Error("listen dedicated gRPC port failed", "addr", addr, "err", err)
+			os.Exit(1)
+		}
+		dedicatedGRPC = &ln
+		go func() {
+			logger.Info("dedicated gRPC push server listening", "addr", addr)
+			if err := grpcSrv.Serve(ln); err != nil {
+				logger.Error("dedicated gRPC server stopped", "err", err)
+				cancel()
+			}
+		}()
+	}
 
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
@@ -87,7 +116,7 @@ func main() {
 	}()
 
 	go func() {
-		logger.Info("control-server listening", "addr", *listen, "state_file", *dataPath)
+		logger.Info("control-server listening (HTTP + gRPC push)", "addr", *listen, "state_file", *dataPath)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Error("http server error", "err", err)
 			cancel()
@@ -97,8 +126,35 @@ func main() {
 	<-ctx.Done()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
+	if dedicatedGRPC != nil {
+		grpcSrv.GracefulStop()
+	} else {
+		grpcSrv.Stop()
+	}
 	_ = httpServer.Shutdown(shutdownCtx)
 	logger.Info("control-server stopped cleanly")
+}
+
+func openControlStore(dataPath, migrateJSON string, logger *slog.Logger) (store.Store, io.Closer, error) {
+	trimmed := strings.TrimSpace(dataPath)
+	if trimmed == "" || strings.HasSuffix(strings.ToLower(trimmed), ".json") {
+		js, err := store.NewJSONStore(trimmed)
+		return js, nil, err
+	}
+	sq, err := store.NewSQLiteStore(trimmed)
+	if err != nil {
+		return nil, nil, err
+	}
+	legacyPath := strings.TrimSpace(migrateJSON)
+	if legacyPath == "" {
+		legacyPath = filepath.Join(filepath.Dir(trimmed), "control-state.json")
+	}
+	if migrated, migErr := sq.ImportJSONIfEmpty(legacyPath); migErr != nil {
+		logger.Warn("auto-migrate legacy JSON state failed", "json_path", legacyPath, "err", migErr)
+	} else if migrated {
+		logger.Info("migrated legacy JSON state into SQLite database", "from", legacyPath, "to", trimmed)
+	}
+	return sq, sq, nil
 }
 
 func envOr(key, fallback string) string {

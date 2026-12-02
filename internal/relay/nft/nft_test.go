@@ -102,3 +102,32 @@ func TestMultiInstanceIsolationRules(t *testing.T) {
 		t.Fatalf("expected WGPort exclusion when WGPort overlaps port range:\n%s", overlap)
 	}
 }
+
+func TestPerPeerUDPFloodProtectionRules(t *testing.T) {
+	rules := RenderBaseRuleset(Config{
+		TableName:       "dst_relay",
+		PublicIface:     "eth0",
+		WGIface:         "wg0",
+		WGPort:          51820,
+		PortStart:       20000,
+		PortEnd:         21000,
+		PeerUDPPPSLimit: 5000,
+		PeerUDPBurst:    2000,
+	})
+	for _, want := range []string{
+		`set peer_udp_egress_limit`,
+		`set peer_udp_ingress_limit`,
+		`flags dynamic,timeout`,
+		`update @peer_udp_egress_limit { ip saddr limit rate over 5000/second burst 2000 packets } counter drop`,
+		`update @peer_udp_ingress_limit { ip daddr limit rate over 10000/second burst 4000 packets } counter drop`,
+	} {
+		if !strings.Contains(rules, want) {
+			t.Fatalf("missing UDP flood rule %q in:\n%s", want, rules)
+		}
+	}
+	egressIdx := strings.Index(rules, "update @peer_udp_egress_limit")
+	estIdx := strings.Index(rules, "ct state established,related accept")
+	if egressIdx < 0 || estIdx < 0 || egressIdx > estIdx {
+		t.Fatalf("UDP flood drop rule MUST appear before ct state established,related accept:\n%s", rules)
+	}
+}

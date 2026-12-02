@@ -26,12 +26,14 @@ type PortMapping struct {
 
 // Config configures interface names, table isolation, and port range used in generated nftables rules.
 type Config struct {
-	TableName   string
-	PublicIface string
-	WGIface     string
-	WGPort      uint16
-	PortStart   uint16
-	PortEnd     uint16
+	TableName       string
+	PublicIface     string
+	WGIface         string
+	WGPort          uint16
+	PortStart       uint16
+	PortEnd         uint16
+	PeerUDPPPSLimit int // Per-peer outbound UDP packets/sec limit (0 disables; inbound allows 2x)
+	PeerUDPBurst    int // Token-bucket burst packets before UDP flood drop triggers
 }
 
 // Manager applies relay NAT and egress whitelist policies.
@@ -57,6 +59,38 @@ func RenderBaseRuleset(cfg Config) string {
 		}
 	}
 
+	var floodSets, floodRules string
+	if cfg.PeerUDPPPSLimit > 0 {
+		egressPPS := cfg.PeerUDPPPSLimit
+		egressBurst := cfg.PeerUDPBurst
+		if egressBurst <= 0 {
+			egressBurst = max(2000, egressPPS/2)
+		}
+		ingressPPS := egressPPS * 2
+		ingressBurst := egressBurst * 2
+		floodSets = `
+    set peer_udp_egress_limit {
+        type ipv4_addr
+        size 65535
+        flags dynamic,timeout
+        timeout 5m
+    }
+
+    set peer_udp_ingress_limit {
+        type ipv4_addr
+        size 65535
+        flags dynamic,timeout
+        timeout 5m
+    }
+`
+		floodRules = fmt.Sprintf(
+			"        iifname %q oifname %q meta l4proto udp update @peer_udp_egress_limit { ip saddr limit rate over %d/second burst %d packets } counter drop\n"+
+				"        iifname %q oifname %q ct status dnat meta l4proto udp update @peer_udp_ingress_limit { ip daddr limit rate over %d/second burst %d packets } counter drop\n",
+			wgIface, pubIface, egressPPS, egressBurst,
+			pubIface, wgIface, ingressPPS, ingressBurst,
+		)
+	}
+
 	return fmt.Sprintf(`add table ip %[1]s
 flush table ip %[1]s
 
@@ -75,7 +109,7 @@ table ip %[1]s {
         type ipv4_addr
         flags interval
     }
-
+%[5]s
     chain prerouting {
         type nat hook prerouting priority dstnat; policy accept;
         %[4]s
@@ -89,7 +123,7 @@ table ip %[1]s {
 
     chain forward {
         type filter hook forward priority filter; policy accept;
-        ct state established,related accept
+%[6]s        ct state established,related accept
         iifname "%[2]s" oifname "%[3]s" ct status dnat accept
         iifname "%[3]s" oifname "%[2]s" ip daddr @egress_whitelist accept
         iifname "%[3]s" oifname "%[2]s" ip daddr @static_egress_cidrs accept
@@ -97,7 +131,7 @@ table ip %[1]s {
         iifname "%[3]s" oifname != "%[2]s" drop
     }
 }
-`, table, pubIface, wgIface, dnatRule)
+`, table, pubIface, wgIface, dnatRule, floodSets, floodRules)
 }
 
 // RenderPortMapSyncScript builds an atomic `nft -f -` script replacing all port mappings

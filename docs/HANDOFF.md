@@ -99,60 +99,38 @@
 
 ---
 
-## 5. 本仓库当前已完成内容（已集成身份、私有节点、服务自启与 CI）
+## 5. 本仓库当前已完成内容（已接入 SQLite、gRPC 推送、WinDivert/wireguard-go 与安全防线）
 
-> ✅ **CI 验证情况**：截至提交 `df89258`，GitHub Actions（[ci.yml](../.github/workflows/ci.yml)）中的 `go-test-and-build`（`go vet`、`go test -v -race ./...` 及 Linux `amd64/arm64`、Windows `amd64` 交叉编译）与 `web-portal` 构建已全部首次跑通（注：开发机本地当时未装 Go 编译器，Go 单元测试与跨平台编译由 GitHub Actions 完成验证；`web/portal` 同时在本地与 CI 均已通过）。
+> ✅ **CI 验证说明**：基线与后续迭代通过 GitHub Actions（[ci.yml](../.github/workflows/ci.yml)）的 `go vet`、`go test -v -race ./...` 及 Linux `amd64/arm64`、Windows `amd64` 交叉编译与打包校验；`web/portal` 同时在本地与 CI 均通过构建校验。
 
 已完成模块：
-- [x] **共享协议与基础工具** (`internal/pkg/wgkey`, `internal/pkg/gamespec`, `internal/pkg/proto`)：Curve25519 密钥对生成、游戏配置模板、统一 DTO。
-- [x] **控制面服务端** (`cmd/control-server`, `internal/control/*`)：JSON 持久化存储（原子写）、连续端口块分配与防冲突、内网 IP 池分配、租约过期回收、完整 REST HTTP API（Go 1.22 ServeMux）、预留 `schema.sql`（SQLite/PG）。
+- [x] **共享协议、gRPC 推送与基础工具** (`internal/pkg/wgkey`, `internal/pkg/gamespec`, `internal/pkg/proto`, `internal/pkg/pushrpc`, `internal/pkg/identity`, `internal/pkg/svcctl`)：Curve25519 密钥对生成与本地持久化、可扩展游戏模板、统一 DTO、gRPC Server-Streaming 主动推送通道、systemd/Windows 自启与状态控制。
+- [x] **控制面服务端** (`cmd/control-server`, `internal/control/*`)：SQLite WAL 持久化（兼容旧 JSON 自动迁移、`schema.sql` 全表定义）、PBKDF2 账号注册登录与 3 次错误锁定 1 小时保护、同节点冲突与私密权限校验、连续端口块与 `exclude_ports` 避让分配、外网安全组 TCP/UDP 可达性探活、HTTP/2 h2c 单端口复用 gRPC 主动推送、完整 REST API 与 Portal 托管。
 - [x] **中转节点守护进程** (`cmd/relay-agent`, `internal/relay/*`)：
   - `wg`：内核态 WireGuard `wg` 命令驱动 + `DryRun` 模拟驱动。
-  - `nft`：原子 `nft -f -` 脚本生成（Map DNAT + SNAT + Egress 白名单）+ `DryRun` 驱动。
+  - `nft`：原子 `nft -f -` 脚本生成（Map DNAT + SNAT + DNS/静态 Egress 白名单 + `peer_udp_egress/ingress_limit` 单 Peer 宽松 UDP Flood PPS 限速）+ `DryRun` 驱动。
   - `dnsproxy`：纯 Go UDP DNS 代理，实现白名单后缀过滤、DNS 线协议解析与 A/AAAA 结果提取回调。
-  - `probe`：`HostProber` 隧道探活（Linux ICMP / DryRun 模拟）+ `/ping` 浏览器 TCP 参考测速端点（设计说明见 [LATENCY.md](LATENCY.md)）。
-  - `qos`：`tc` 单 IP 限速驱动 + `DryRun`。
-  - `agent`：控制面注册、心跳、快照全量对账（Reconcile）循环。
+  - `probe`：`HostProber` 隧道探活 + `/ping` HTTP 测速限流端点 + UDP 安全组回显探针（[LATENCY.md](LATENCY.md)）。
+  - `qos` & `traffic`：`tc` 单 IP 限速 + `vnstat/proc` 月流量配额监控与远程重置。
+  - `agent`：多实例 `--instance` 隔离、注册/心跳/gRPC 推送秒级对账、僵尸握手清理、CLI `release` / `kick` 指令。
 - [x] **客户端核心与饥荒适配器** (`cmd/host-client`, `internal/client/*`)：
-  - `game/dst`：完整的饥荒存档扫描、`cluster.ini` / `server.ini` 解析、`server_port` 备份/修改对齐/还原。
-  - `divert/ipv4.go`：纯 Go 零分配 IPv4 源/目的地址改写、IP/UDP/TCP RFC1071 增量校验和重算、内网/回环旁路判断。
-  - `tunnel`：隧道接口抽象 + `DryRunEngine`（可在无特权驱动下验证控制面全流程）。
-- [x] **Web 控制台原型** (`web/portal`)：Vue 3 + TypeScript + Vite 界面，对接控制面 API 展示节点状态与活跃隧道。
+  - `game/dst`：完整的饥荒存档扫描、`cluster.ini` / `server.ini` 解析、`server_port` 预探测避让对齐与退出还原。
+  - `divert`：IPv4/TCP/UDP 包改写、RFC1624 增量校验和、内网旁路、Windows `WinDivert`（`FLOW`+`SOCKET`+`NETWORK`）进程级分流与内存 ICMP Echo 回复。
+  - `tunnel`：`wireguard-go` 用户态内存 TUN 引擎 + `DryRunEngine`。
+- [x] **Web 控制台** (`web/portal`)：Vue 3 + TypeScript + Vite 界面，支持登录/注册/防爆破提示、极简节点列表、安全组可达性检测展示、节点接入放行文本提示、节点详情/流量监控/房间管理与命令生成器。
 - [x] **部署基线与 CI** (`deploy/`, `.github/workflows/ci.yml`)。
 
 ---
 
-## 6. 回家/后续开发的优先待办清单（Next Steps）
+## 6. 后续实机验证与演进清单（Next Steps）
 
-建议按以下顺序接着往下做：
+### Milestone 1：实机编译与中转/客户端验证
+1. 在装有 Go 1.25+ 的电脑上执行 `go test -v -race ./...`，或在 GitHub Actions Artifacts 直接下载编译好的二进制与前端包。
+2. 找一台测试用 Linux 云服务器（Ubuntu 22.04/24.04 或 Debian 12），放行 `51820/udp`、`20000-21000/udp`、`18080/tcp`，运行 `deploy/relay-init/setup-relay.sh` 初始化 `wg0` 与内核参数，启动真实模式（去掉 `--dry-run`）的 `relay-agent` 与 `control-server`。
+3. 分别用 Linux 测试机（`deploy/client-linux/run-dst-in-netns.sh`）与 Windows 家宽主机（`host-client.exe` 同目录放置签名版 `WinDivert.dll` + `WinDivert64.sys`，管理员权限运行）实测 DST 双世界挂载：确认官方大厅显示公益服 IP、路人零安装进服、下洞穴切换、晚高峰丢包重连与端口还原。
 
-### Milestone 1：编译验证与实机中转验证
-1. 在装有 Go 1.22+ 的电脑上执行：
-   ```bash
-   go test ./...
-   ```
-   确认本地全部单元测试通过。
-2. 找一台测试用 Linux 云服务器（Ubuntu 22.04/24.04 或 Debian 12），运行 `deploy/relay-init/setup-relay.sh` 初始化 `wg0` 与内核参数，启动真实模式（去掉 `--dry-run`）的 `relay-agent` 与 `control-server`（初期可直接合署同一台机，`--control http://127.0.0.1:8080`，记得修改默认 `--admin-token`）。
-3. 在一台 Linux 测试机（或海外源服）上用 `ip netns`（不急着先搞 Windows WinDivert）实测 DST 双世界挂载：确认官方大厅显示公益服 IP、普通朋友零安装进服、进洞穴切换正常。
-4. 可在 `.github/workflows/ci.yml` 增加 `actions/upload-artifact` 步骤，方便每次 push 后直接从 GitHub Actions 下载编译好的跨平台二进制包。
-
-### Milestone 2：Windows 客户端真实数据面接入（最核心难点）
-1. 在 `internal/client/tunnel/` 中新增 `wireguard_engine.go`（引入 `golang.zx2c4.com/wireguard` 的用户态内存 TUN 引擎，替换 `DryRunEngine`）。
-2. 在 `internal/client/divert/` 中新增 `windivert_windows.go`（接入 `github.com/jamesits/go-windivert` 或 `github.com/ddkwork/WinDivert`，配合官方签名版 `WinDivert.dll` + `WinDivert64.sys`）：
-   - 开启 `FLOW` 层维护 `PID ↔ 五元组` 与 `UDP bind 本地端口` 映射（识别 `dontstarve_dedicated_server_nullrenderer*.exe`）。
-   - 开启 `NETWORK` 层抓取命中进程的非局域网流量，按 `divert/ipv4.go` 改写 IP 并通过 `wireguard-go` 收发。
-   - 对目标进程发往本地 DNS（UDP 53）的包做 NAT 重定向到 `10.66.0.1:53`。
-3. 补齐**本地端口占用预探测 + 控制面 `exclude_ports` 避让重分**：写入 `server.ini` 前先探测本地 UDP 端口是否空闲，冲突时自动向控制面换下一段端口。
-4. 用实机 Windows 家庭宽带（NAT 后）+ 公益测试机压测晚高峰跨网丢包、断线重连和自动恢复端口功能。
-
-### Milestone 3：生产安全与体验打磨
-1. **DNS/防火墙增强**：
-   - 将 Steam 运行时用到的实际 CM / SDR 域名或端口段抓包核实并补充进 `internal/pkg/gamespec/gamespec.go`，避免某地区 Steam 认证超时。
-   - 在 `nftables` 和 `tc` 上增加针对单 Peer 的 UDP Flood 速率限制与防僵尸连接主动剔除。
-2. **控制面切换真实数据库（SQLite / PostgreSQL）**：
-   - 目前已具备 `internal/control/auth`（PBKDF2 用户注册登录、个人 `EnrollToken`、私有节点权限、Per-IP 限流、每节点独立 `node_token`）及基于 JSON 原子文件的持久化。
-   - 节点和数据量大后，基于 `internal/control/store/schema.sql` 接入 SQLite（`modernc.org/sqlite`）或 PostgreSQL（`pgx`）即可，接口和业务无需大改。
-3. **客户端打包升级（Wails v2）**：
-   - 将 `cmd/host-client` 与 `web/desktop` 用 Wails v2 打包成桌面客户端，加上 Windows UAC 清单或拆成系统服务，做好数字签名或尽量规避杀软误报。
-4. **控制面与 Relay 通信升级**：
-   - 目前 Relay 默认定期向控制面轮询快照 + 心跳（稳定性极高，即使网络瞬断也能自愈）；后续可加上控制面主动推送 webhook / gRPC 流式通知，做到创建房间秒级生效。
+### Milestone 2：游戏适配拓展与高级体验打磨
+1. **Steam 运行域名补齐**：抓包核实各区 Steam CM / SDR 运行域名并按需扩充 `gamespec` 或节点自定义模板。
+2. **可选 TCP / 任意本地端口转发模式（Web / 非游戏服务穿透）**：目前 `nft.go` 仅对游戏端口做 UDP DNAT 且要求“公网端口 == 本地端口”；如需支持把本机 `localhost:2888` Web 服务直接暴露公网，可后续为 `nft.go` 增加 `@tcp_port_to_peer` 并为 `host-client` 补充用户态本地端口转发。
+3. **客户端打包升级（Wails v2）**：将 `cmd/host-client` 封装为带 UAC 提权清单或 Windows 服务化的桌面应用，降低普通开服用户使用门槛与杀软误报风险。
+4. **控制面高可用（PostgreSQL）**：当前已具备 SQLite WAL 单机高性能持久化；未来若需控制面多机集群部署，可沿 `schema.sql` 迁移至 PostgreSQL（`pgx`）。

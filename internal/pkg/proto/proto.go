@@ -124,7 +124,7 @@ type NodeRegisterRequest struct {
 	PortRangeStart           uint16          `json:"port_range_start"`
 	PortRangeEnd             uint16          `json:"port_range_end"`
 	MaxTunnels               int             `json:"max_tunnels"`
-	RateLimitMbps            int             `json:"rate_limit_mbps,omitempty"`
+	RateLimitMbps            int             `json:"rate_limit_mbps"`
 	AllowTCP                 bool            `json:"allow_tcp,omitempty"`
 	AllowEgress              bool            `json:"allow_egress,omitempty"`
 	IsPrivate                bool            `json:"is_private,omitempty"`
@@ -194,7 +194,7 @@ type NodeRecord struct {
 	PortRangeStart           uint16            `json:"port_range_start"`
 	PortRangeEnd             uint16            `json:"port_range_end"`
 	MaxTunnels               int               `json:"max_tunnels"`
-	RateLimitMbps            int               `json:"rate_limit_mbps,omitempty"`
+	RateLimitMbps            int               `json:"rate_limit_mbps"`
 	AllowTCP                 bool              `json:"allow_tcp,omitempty"`
 	AllowEgress              bool              `json:"allow_egress,omitempty"`
 	IsPrivate                bool              `json:"is_private,omitempty"`
@@ -253,7 +253,7 @@ type NodePublicView struct {
 	PortRangeStart           uint16            `json:"port_range_start"`
 	PortRangeEnd             uint16            `json:"port_range_end"`
 	MaxTunnels               int               `json:"max_tunnels"`
-	RateLimitMbps            int               `json:"rate_limit_mbps,omitempty"`
+	RateLimitMbps            int               `json:"rate_limit_mbps"`
 	AllowTCP                 bool              `json:"allow_tcp,omitempty"`
 	AllowEgress              bool              `json:"allow_egress,omitempty"`
 	IsPrivate                bool              `json:"is_private,omitempty"`

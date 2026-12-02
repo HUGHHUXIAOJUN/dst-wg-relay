@@ -394,3 +394,70 @@ func TestAgentGRPCPushImmediateSyncAndRelease(t *testing.T) {
 		t.Fatal("expected OnReleased callback on EventNodeReleased push")
 	}
 }
+
+type recordingQoSManager struct {
+	mu    sync.Mutex
+	rates []int
+}
+
+func (r *recordingQoSManager) SyncPeerLimits(_ context.Context, _ []string, rateMbps int) error {
+	r.mu.Lock()
+	r.rates = append(r.rates, rateMbps)
+	r.mu.Unlock()
+	return nil
+}
+
+func TestAgentDisableQoSRateZero(t *testing.T) {
+	var registeredRate int
+	ctrlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/nodes/register":
+			var req proto.NodeRegisterRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			registeredRate = req.RateLimitMbps
+			_ = json.NewEncoder(w).Encode(proto.NodeRecord{NodeID: "n1", Online: true, RateLimitMbps: req.RateLimitMbps})
+		case "/api/v1/nodes/n1/heartbeat":
+			_ = json.NewEncoder(w).Encode(proto.NodeRecord{NodeID: "n1", Online: true})
+		case "/api/v1/nodes/n1/snapshot":
+			_ = json.NewEncoder(w).Encode(proto.NodeSnapshotResponse{
+				Node: proto.NodeRecord{NodeID: "n1", Online: true},
+				Tunnels: []proto.TunnelLease{{
+					ID:              "tun_1",
+					ClientPublicKey: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+					ClientWGIP:      "10.66.0.2",
+					Ports:           []uint16{20000},
+					CreatedAt:       time.Now().UTC(),
+				}},
+			})
+		}
+	}))
+	defer ctrlSrv.Close()
+
+	recQoS := &recordingQoSManager{}
+	agZero := New(Config{
+		ControlURL:  ctrlSrv.URL,
+		EnrollToken: "tok",
+		Node:        proto.NodeRegisterRequest{NodeID: "n1", Name: "N1", Region: "R", PublicIP: "1.2.3.4", WGPort: 51820, WGPublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", TunnelCIDR: "10.66.0.0/16", PortRangeStart: 20000, PortRangeEnd: 20100, MaxTunnels: 10},
+		DisableQoS:  true,
+	}, wg.NewDryRunManager(nil), nft.NewDryRunManager(nft.Config{TableName: "t", PublicIface: "eth0", WGIface: "wg0"}, nil), recQoS)
+
+	if err := agZero.reconcileAt(context.Background(), time.Now().UTC()); err != nil {
+		t.Fatalf("reconcileAt failed: %v", err)
+	}
+	if registeredRate != 0 || agZero.StatusSnapshot().RateLimitMbps != 0 {
+		t.Fatalf("expected RateLimitMbps=0 when DisableQoS=true, got registered=%d status=%d", registeredRate, agZero.StatusSnapshot().RateLimitMbps)
+	}
+	recQoS.mu.Lock()
+	defer recQoS.mu.Unlock()
+	if len(recQoS.rates) != 1 || recQoS.rates[0] != 0 {
+		t.Fatalf("expected SyncPeerLimits called with rateMbps=0, got %v", recQoS.rates)
+	}
+
+	// Default zero-value PeerRateMbps without DisableQoS preserves 10 Mbps default.
+	agDefault := New(Config{
+		Node: proto.NodeRegisterRequest{NodeID: "n1", Name: "N1", Region: "R", PublicIP: "1.2.3.4", WGPort: 51820, WGPublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", TunnelCIDR: "10.66.0.0/16", PortRangeStart: 20000, PortRangeEnd: 20100, MaxTunnels: 10},
+	}, nil, nil, nil)
+	if agDefault.StatusSnapshot().RateLimitMbps != 10 {
+		t.Fatalf("expected default RateLimitMbps=10, got %d", agDefault.StatusSnapshot().RateLimitMbps)
+	}
+}

@@ -923,3 +923,58 @@ func TestSocks5EgressGatewayGatingAndZeroPorts(t *testing.T) {
 		t.Fatalf("unexpected socks5_gateway lease: %+v", res.Tunnel)
 	}
 }
+
+func TestRenewTunnelAuthAndSourceIP(t *testing.T) {
+	st, _ := store.NewJSONStore("")
+	svc := New(st, DefaultConfig())
+	now := time.Date(2026, 12, 2, 14, 0, 0, 0, time.UTC)
+
+	nodeKP, _ := wgkey.GenerateKeyPair()
+	if _, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID: "n-hb", InstanceID: "inst_hb", Name: "HB Node", Region: "HK",
+		PublicIP: "1.95.127.40", WGPort: 51820, WGPublicKey: nodeKP.PublicKey,
+		TunnelCIDR: "10.66.0.0/24", PortRangeStart: 20000, PortRangeEnd: 20010, MaxTunnels: 5,
+		NodeToken: "ntk_hb_secret",
+	}, adminCreds("inst_hb"), now); err != nil {
+		t.Fatal(err)
+	}
+
+	cKP, _ := wgkey.GenerateKeyPair()
+	allocResp, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "n-hb", GameID: "dst", ClientPublicKey: cKP.PublicKey,
+	}, auth.Actor{}, "198.51.100.1", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing credentials -> ErrUnauthorized; wrong token -> ErrForbidden.
+	if _, err := svc.RenewTunnel(allocResp.Tunnel.ID, proto.TunnelHeartbeatRequest{}, NodeCreds{}, "", "198.51.100.2", now.Add(10*time.Second)); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for unauthenticated heartbeat, got %v", err)
+	}
+	if _, err := svc.RenewTunnel(allocResp.Tunnel.ID, proto.TunnelHeartbeatRequest{}, NodeCreds{}, "wrong-token", "198.51.100.2", now.Add(10*time.Second)); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for wrong X-Tunnel-Token, got %v", err)
+	}
+
+	// Valid X-Tunnel-Token renews lease, updates SourceIP, and records ClientRTTMS.
+	rtt := 28
+	hbResp, err := svc.RenewTunnel(allocResp.Tunnel.ID, proto.TunnelHeartbeatRequest{ClientRTTMS: &rtt}, NodeCreds{}, allocResp.ControlToken, "198.51.100.99", now.Add(30*time.Second))
+	if err != nil {
+		t.Fatalf("expected RenewTunnel with valid X-Tunnel-Token to succeed: %v", err)
+	}
+	if !hbResp.ExpiresAt.After(allocResp.Tunnel.ExpiresAt) {
+		t.Fatalf("expected renewed ExpiresAt > original: %v vs %v", hbResp.ExpiresAt, allocResp.Tunnel.ExpiresAt)
+	}
+	snap := st.Snapshot()
+	stored := snap.Tunnels[allocResp.Tunnel.ID]
+	if stored.SourceIP != "198.51.100.99" || stored.RelayToHostMS == nil || *stored.RelayToHostMS != 28 {
+		t.Fatalf("expected SourceIP refreshed and RTT recorded, got %+v", stored)
+	}
+
+	// Node token / admin can also renew without clobbering client's SourceIP.
+	if _, err := svc.RenewTunnel(allocResp.Tunnel.ID, proto.TunnelHeartbeatRequest{}, NodeCreds{NodeToken: "ntk_hb_secret"}, "", "10.0.0.1", now.Add(40*time.Second)); err != nil {
+		t.Fatalf("expected RenewTunnel with X-Node-Token to succeed: %v", err)
+	}
+	if gotIP := st.Snapshot().Tunnels[allocResp.Tunnel.ID].SourceIP; gotIP != "198.51.100.99" {
+		t.Fatalf("expected node token renewal to preserve client SourceIP, got %q", gotIP)
+	}
+}

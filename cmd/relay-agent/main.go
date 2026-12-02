@@ -205,6 +205,10 @@ func runAgent(args []string) {
 		logger.Error("invalid --monthly-limit-gb value", "value", *monthlyLimitGB, "err", err)
 		os.Exit(2)
 	}
+	if *rateMbps < 0 {
+		logger.Error("invalid --rate-mbps value (must be >= 0)", "value", *rateMbps)
+		os.Exit(2)
+	}
 	resolvedRegion := agent.ResolveRegion(context.Background(), *region, *publicIP, *dryRun, nil)
 
 	monIface := strings.TrimSpace(*trafficIface)
@@ -379,6 +383,7 @@ func runAgent(args []string) {
 		ClientOfflineTTL: *clientOfflineTTL,
 		IdleTimeout:      idleTimeout,
 		PeerRateMbps:     *rateMbps,
+		DisableQoS:       *rateMbps == 0,
 		EnableDNSProxy:   *enableDNS,
 		DNSListenAddr:    *dnsListen,
 		UpstreamDNS:      *upstreamDNS,

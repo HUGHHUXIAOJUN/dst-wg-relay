@@ -220,16 +220,19 @@ func (s *Session) Acquire(ctx context.Context) (proto.TunnelLease, error) {
 	return s.lease, nil
 }
 
+func (s *Session) tunnelHeaders() map[string]string {
+	if s.controlToken == "" {
+		return nil
+	}
+	return map[string]string{"X-Tunnel-Token": s.controlToken}
+}
+
 // Release terminates the active tunnel lease on the Control Plane immediately.
 func (s *Session) Release(ctx context.Context) error {
 	if s.lease.ID == "" {
 		return nil
 	}
-	headers := map[string]string{}
-	if s.controlToken != "" {
-		headers["X-Tunnel-Token"] = s.controlToken
-	}
-	return s.doJSON(ctx, http.MethodDelete, "/api/v1/tunnels/"+s.lease.ID, nil, nil, headers)
+	return s.doJSON(ctx, http.MethodDelete, "/api/v1/tunnels/"+s.lease.ID, nil, nil, s.tunnelHeaders())
 }
 
 // Run blocks while maintaining Control Plane heartbeats and running the tunnel Engine until ctx ends
@@ -265,7 +268,7 @@ func (s *Session) Run(ctx context.Context) error {
 			return nil
 		case <-ticker.C:
 			var hbResp proto.TunnelHeartbeatResponse
-			err := s.doJSON(runCtx, http.MethodPost, "/api/v1/tunnels/"+s.lease.ID+"/heartbeat", proto.TunnelHeartbeatRequest{}, &hbResp, nil)
+			err := s.doJSON(runCtx, http.MethodPost, "/api/v1/tunnels/"+s.lease.ID+"/heartbeat", proto.TunnelHeartbeatRequest{}, &hbResp, s.tunnelHeaders())
 			if err != nil {
 				var ae *httpStatusError
 				if errors.As(err, &ae) && (ae.StatusCode == http.StatusNotFound || ae.StatusCode == http.StatusGone) {

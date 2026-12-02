@@ -694,3 +694,82 @@ func TestAllowTCPReachabilityAndPortForwardHTTP(t *testing.T) {
 		t.Fatalf("expected HTTP 409 Conflict for occupied preferred_ports, got %d", dupResp.StatusCode)
 	}
 }
+
+func TestTunnelHeartbeatAuthAndSourceIPHTTP(t *testing.T) {
+	st, _ := store.NewJSONStore("")
+	now := time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)
+	alloc := allocator.New(st, allocator.DefaultConfig())
+	srv := New(alloc, Options{
+		AdminToken: "admin-sec",
+		NowFn:      func() time.Time { return now },
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	nodeKP, _ := wgkey.GenerateKeyPair()
+	regBody, _ := json.Marshal(proto.NodeRegisterRequest{
+		NodeID: "hb-node", InstanceID: "inst_hb", Name: "HB", Region: "HK",
+		PublicIP: "1.95.127.50", WGPort: 51820, WGPublicKey: nodeKP.PublicKey,
+		TunnelCIDR: "10.66.0.0/24", PortRangeStart: 20000, PortRangeEnd: 20010, MaxTunnels: 5,
+	})
+	regReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/nodes/register", bytes.NewReader(regBody))
+	regReq.Header.Set("Content-Type", "application/json")
+	regReq.Header.Set("Authorization", "Bearer admin-sec")
+	regResp, err := http.DefaultClient.Do(regReq)
+	if err != nil || regResp.StatusCode != http.StatusOK {
+		t.Fatalf("register failed: err=%v resp=%v", err, regResp)
+	}
+	_ = regResp.Body.Close()
+
+	cKP, _ := wgkey.GenerateKeyPair()
+	allocBody, _ := json.Marshal(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "hb-node", GameID: "dst", ClientPublicKey: cKP.PublicKey,
+	})
+	allocResp, err := http.Post(ts.URL+"/api/v1/tunnels/allocate", "application/json", bytes.NewReader(allocBody))
+	if err != nil || allocResp.StatusCode != http.StatusOK {
+		t.Fatalf("allocate failed: err=%v resp=%v", err, allocResp)
+	}
+	var aOut proto.AllocateTunnelResponse
+	_ = json.NewDecoder(allocResp.Body).Decode(&aOut)
+	_ = allocResp.Body.Close()
+
+	hbURL := ts.URL + "/api/v1/tunnels/" + aOut.Tunnel.ID + "/heartbeat"
+
+	// 1. Missing X-Tunnel-Token -> 401
+	unauthResp, err := http.Post(hbURL, "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without X-Tunnel-Token, got %d", unauthResp.StatusCode)
+	}
+
+	// 2. Wrong X-Tunnel-Token -> 403
+	badReq, _ := http.NewRequest(http.MethodPost, hbURL, strings.NewReader(`{}`))
+	badReq.Header.Set("X-Tunnel-Token", "ctk_wrong")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong X-Tunnel-Token, got %d", badResp.StatusCode)
+	}
+
+	// 3. Valid X-Tunnel-Token -> 200
+	now = now.Add(30 * time.Second)
+	okReq, _ := http.NewRequest(http.MethodPost, hbURL, strings.NewReader(`{"client_rtt_ms": 22}`))
+	okReq.Header.Set("Content-Type", "application/json")
+	okReq.Header.Set("X-Tunnel-Token", aOut.ControlToken)
+	okResp, err := http.DefaultClient.Do(okReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hbOut proto.TunnelHeartbeatResponse
+	_ = json.NewDecoder(okResp.Body).Decode(&hbOut)
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK || !hbOut.ExpiresAt.After(aOut.Tunnel.ExpiresAt) {
+		t.Fatalf("expected 200 renewed heartbeat, status=%d resp=%+v", okResp.StatusCode, hbOut)
+	}
+}

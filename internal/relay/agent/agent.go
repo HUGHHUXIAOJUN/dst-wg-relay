@@ -47,6 +47,7 @@ type Config struct {
 	ClientOfflineTTL  time.Duration // Always-on offline/exited client detection TTL (default 3m)
 	IdleTimeout       time.Duration // Optional no-business-traffic idle kick (0 = never)
 	PeerRateMbps      int
+	DisableQoS        bool // Explicitly disables per-peer tc rate limiting when true (e.g., --rate-mbps 0)
 	EnableDNSProxy    bool
 	DNSListenAddr     string
 	UpstreamDNS       string
@@ -139,7 +140,9 @@ func New(cfg Config, wgMgr wg.Manager, nftMgr nft.Manager, qosMgr qos.Manager) *
 	if cfg.IdleTimeout < 0 {
 		cfg.IdleTimeout = 0
 	}
-	if cfg.PeerRateMbps <= 0 {
+	if cfg.DisableQoS || cfg.PeerRateMbps < 0 {
+		cfg.PeerRateMbps = 0
+	} else if cfg.PeerRateMbps == 0 {
 		cfg.PeerRateMbps = 10
 	}
 	if cfg.Logger == nil {

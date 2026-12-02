@@ -571,8 +571,10 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 	return resp, err
 }
 
-// RenewTunnel extends an active tunnel lease and optionally records host-reported tunnel RTT.
-func (s *Service) RenewTunnel(tunnelID string, req proto.TunnelHeartbeatRequest, now time.Time) (proto.TunnelHeartbeatResponse, error) {
+// RenewTunnel extends an active tunnel lease when authorized by X-Tunnel-Token,
+// node owner, owning relay-agent X-Node-Token, or admin, and optionally updates
+// the client's source IP (for X-Tunnel-Token callers) and measured tunnel RTT.
+func (s *Service) RenewTunnel(tunnelID string, req proto.TunnelHeartbeatRequest, creds NodeCreds, clientControlToken, clientIP string, now time.Time) (proto.TunnelHeartbeatResponse, error) {
 	var resp proto.TunnelHeartbeatResponse
 	var purgeEvents []NodeEvent
 	err := s.store.Update(func(st *store.State) error {
@@ -582,9 +584,17 @@ func (s *Service) RenewTunnel(tunnelID string, req proto.TunnelHeartbeatRequest,
 		if !ok {
 			return ErrTunnelNotFound
 		}
+		node, hasNode := st.Nodes[tun.NodeID]
+		isClientSecret, authErr := authorizeTunnelOp(tun, node, hasNode, creds, clientControlToken)
+		if authErr != nil {
+			return authErr
+		}
 		nowUTC := now.UTC()
 		tun.LastHeartbeatAt = nowUTC
 		tun.ExpiresAt = nowUTC.Add(s.cfg.LeaseTTL)
+		if clientIP != "" && isClientSecret {
+			tun.SourceIP = clientIP
+		}
 		if req.ClientRTTMS != nil && *req.ClientRTTMS >= 0 {
 			if tun.RelayToHostMS == nil || tun.LatencyUpdatedAt == nil || nowUTC.Sub(*tun.LatencyUpdatedAt) > time.Minute {
 				ms := *req.ClientRTTMS
@@ -627,15 +637,8 @@ func (s *Service) ReleaseTunnelWithNodeTokenAt(tunnelID string, creds NodeCreds,
 			return ErrTunnelNotFound
 		}
 		node, hasNode := st.Nodes[tun.NodeID]
-		actor := creds.Actor
-		isNodeOwner := hasNode && actor.Authenticated && node.OwnerUsername != "" && node.OwnerUsername == actor.Username
-		isNodeSecret := hasNode && creds.NodeToken != "" && node.NodeToken != "" && subtleEqual(creds.NodeToken, node.NodeToken)
-		hasClientSecret := clientControlToken != "" && tun.ControlToken != "" && subtleEqual(clientControlToken, tun.ControlToken)
-		if !actor.IsAdmin && !isNodeOwner && !isNodeSecret && !hasClientSecret {
-			if !actor.Authenticated && creds.NodeToken == "" && clientControlToken == "" {
-				return ErrUnauthorized
-			}
-			return ErrForbidden
+		if _, authErr := authorizeTunnelOp(tun, node, hasNode, creds, clientControlToken); authErr != nil {
+			return authErr
 		}
 		delete(st.Tunnels, tunnelID)
 		if hasNode {
@@ -654,6 +657,20 @@ func (s *Service) ReleaseTunnelWithNodeTokenAt(tunnelID string, creds NodeCreds,
 		s.emitEvents(pending)
 	}
 	return err
+}
+
+func authorizeTunnelOp(tun proto.TunnelLease, node proto.NodeRecord, hasNode bool, creds NodeCreds, clientControlToken string) (isClientSecret bool, err error) {
+	actor := creds.Actor
+	isNodeOwner := hasNode && actor.Authenticated && node.OwnerUsername != "" && node.OwnerUsername == actor.Username
+	isNodeSecret := hasNode && creds.NodeToken != "" && node.NodeToken != "" && subtleEqual(creds.NodeToken, node.NodeToken)
+	hasClientSecret := clientControlToken != "" && tun.ControlToken != "" && subtleEqual(clientControlToken, tun.ControlToken)
+	if !actor.IsAdmin && !isNodeOwner && !isNodeSecret && !hasClientSecret {
+		if !actor.Authenticated && creds.NodeToken == "" && clientControlToken == "" {
+			return false, ErrUnauthorized
+		}
+		return false, ErrForbidden
+	}
+	return hasClientSecret, nil
 }
 
 // UpdateNodeReachability stores external TCP/UDP port probe results measured by Control Plane.

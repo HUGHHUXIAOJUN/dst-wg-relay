@@ -343,7 +343,9 @@ func (s *Server) handleHeartbeatTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	resp, err := s.alloc.RenewTunnel(tunID, req, s.nowFn())
+	creds := s.resolveNodeCreds(r)
+	ctrlTok := strings.TrimSpace(r.Header.Get("X-Tunnel-Token"))
+	resp, err := s.alloc.RenewTunnel(tunID, req, creds, ctrlTok, s.extractClientIP(r), s.nowFn())
 	if err != nil {
 		writeServiceError(w, err)
 		return

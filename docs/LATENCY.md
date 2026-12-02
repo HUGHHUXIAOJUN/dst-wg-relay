@@ -25,7 +25,7 @@
 为了保持零兼容坑与极简代码量，目前前后端采用如下最简实现：
 
 1. **段①（用户浏览器 → 中转节点，TCP 参考值）**
-   * **服务端**：[internal/relay/probe/probe.go](../internal/relay/probe/probe.go) 中的 `ServeHTTPPing` 在每个中转节点监听一个极简 CORS `GET /ping` 接口（默认 `:18080`，`cmd/relay-agent` 支持 `--probe-listen` / `--probe-url`）。
+   * **服务端**：[internal/relay/probe/probe.go](../internal/relay/probe/probe.go) 中的 `ServeHTTPPing` 在每个中转节点监听一个极简 CORS `/ping` 接口（支持 `GET`/`HEAD`/`OPTIONS`，默认 `:18080`，`cmd/relay-agent` 支持 `--probe-listen` / `--probe-url`），并内置按 IP 的滑动窗口限流（默认每 `10s` 最多 `9` 次请求，超限返回 `429`）。
    * **浏览器端**：[web/portal/src/api.ts](../web/portal/src/api.ts) 中的 `probeRelayTCP` 先做 1 次连接预热（吃掉初次 TCP/TLS 握手开销），再连测 2 次取较小 RTT 作为参考。
    * **已知局限**：浏览器沙盒不能发原生态 UDP Socket，因此走 HTTP/TCP 仅能代表物理距离与基础绕路，无法体现“运营商只针对 UDP 限速丢包”的情况。
 
@@ -33,8 +33,9 @@
    * **接口抽象**：`probe.HostProber`（位于 [probe.go](../internal/relay/probe/probe.go)）。
    * **当前实现**：
      * Linux 实机模式使用 `ICMPPingProber`（`ping -n -c 1 -W 1 <client_wg_ip>`），每隔 `15s` 并发探测在线隧道并通过节点心跳 `tunnel_latencies` 上报给 `control-server`。
+     * Windows `WinDivert + wireguard-go` 虽无系统虚拟网卡，但 [wg_engine.go](../internal/client/tunnel/wg_engine.go) 的内存 TUN（`memoryTUN.Write`）已通过 `divert.BuildICMPEchoReply` 直接在用户态应答发往 `client_wg_ip` 的 ICMPv4 Echo 请求；`ForwardEngine` / `Socks5Engine` 基于 gVisor `netstack` 同样自动响应 ICMP Ping。
      * `--dry-run` 联调模式使用 `DryRunProber` 生成模拟参考值，便于本地开发直观看 UI 分段效果。
-   * **控制面接口兼容**：[proto.go](../internal/pkg/proto/proto.go) 中的 `TunnelHeartbeatRequest` 同样预留了 `client_rtt_ms` 字段，支持客户端将来反向补报。
+   * **控制面接口兼容**：[proto.go](../internal/pkg/proto/proto.go) 中的 `TunnelHeartbeatRequest` 同样预留了 `client_rtt_ms` 字段（当前 `host-client` 尚未主动上报），支持客户端将来反向补报。
 
 ---
 
@@ -42,9 +43,8 @@
 
 由于职责边界与接口已经拆好，以后按需替换某一段不会牵扯整体架构：
 
-1. **升级段②以支持 Windows WinDivert 无虚拟网卡客户端（Milestone 2）**：
-   * 当 Windows 客户端通过 `WinDivert` 只拦截游戏进程包而不给系统挂 `Wintun` 网卡时，宿主机 Windows 不会响应针对 `10.66.0.x` 的 ICMP Ping。
-   * **改法**：在 [probe.go](../internal/relay/probe/probe.go) 新增 `UDPProber` 实现 `HostProber` 接口，在 `host-client` 隧道栈内暴露一个小 UDP Echo 端口响应探测包（或由客户端定时发 UDP Ping 给 `10.66.0.1` 并在 `/heartbeat` 带 `client_rtt_ms` 上报），`control-server` 与前端无需改动即可直接生效。
+1. **在 ICMP 被过滤环境或客户端主动探测下增强段②（可选）**：
+   * 若未来需要改用应用层探测或补充客户端侧视角，可在 [probe.go](../internal/relay/probe/probe.go) 新增 `UDPProber` 实现 `HostProber` 接口，或在 `host-client` 的 `/heartbeat` 心跳中填充预留的 `client_rtt_ms` 字段，`control-server` 与前端无需改动接口即可直接展示。
 2. **升级段①为真实 UDP 测速（可选）**：
    * **面向开服端客户端**：直接在 `cmd/host-client` 里用 Go 原生 `net.Dial("udp", ...)` 测中转机 UDP 延迟+丢包率，准度最高。
    * **面向纯网页访客**：如未来确实需要纯网页测 UDP 丢包，只需把前端的 `probeRelayTCP` 替换成 WebRTC `DataChannel`（非可靠 UDP 模式）并在中转端加挂轻量 ICE-Lite 服务即可，界面展示和 `control-server` 接口完全不变。

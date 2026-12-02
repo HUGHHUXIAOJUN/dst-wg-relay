@@ -80,7 +80,7 @@
 ### 4.3 本地开服端口为什么必须等于公网分配端口？冲突了怎么办？
 * 虽然中转机 `nftables` Map（`ipv4_addr . inet_service`）底层支持跨端口映射，但**饥荒服务端在通过 TLS 加密的 HTTPS 请求向 Klei `lobby-v2` 注册时，会把 `server.ini` 里的 `server_port` 写进加密载荷上报给大厅**。如果不对齐，路人在大厅拿到的端口号会和公网映射端口错位。
 * **多开场景**：本机多开多个存档时，各自向控制面申请独立的隧道即可，天然分到不冲突的不同端口块。
-* **单开遇到本地端口恰好被其他软件占用时**：后续（Milestone 2）应在客户端写入 `server.ini` 前增加**本地 UDP 端口占用预探测**，若冲突则在申请接口补充 `exclude_ports` 让控制面顺延分配下一组空闲端口；Linux `ip netns` 方案则拥有独立网络命名空间端口表，天然无冲突。
+* **单开遇到本地端口恰好被其他软件占用时**：已实现在客户端写入 `server.ini` 前执行**本地 UDP 端口占用预探测**（`acquireWithPortProbe`），若冲突则自动在申请接口补充 `exclude_ports` 让控制面顺延分配下一组空闲端口（最多重试 4 次）；Linux `ip netns` 方案则拥有独立网络命名空间端口表，天然无冲突。
 
 ### 4.4 兼作海外源服加速，以及跨境稳定性 / 合规边界（极其重要）
 * **服务端侧加速原理**：当游戏源服本身在海外（例如日本/新加坡 OCI）但国内玩家直连绕路/晚高峰丢包时，可通过中转节点把长链路拆成 `玩家 ↔ 优化中转机` + `中转机 ↔ 海外源服` 两段高稳路径，实现全服玩家零安装加速。
@@ -95,13 +95,13 @@
 * **恶意公共节点信任边界（重要说明）**：任何中转服务器在原理上都经手该节点的明文/解封包游戏 UDP 数据与连入玩家 IP，**技术上无法彻底阻止恶意节点运行方偷窥或丢包**。本项目已做的是通过 `EnrollToken` + 每节点独立 `node_token` 防止未授权乱注册或越权操作他人节点；最终体验信任保障依靠“官方节点 + 信任说明 + 鼓励自建私有节点”。
 * **主动释放节点联动（`410 Gone` + 关闭自启 + 客户端 `404` 退出）**：
   * 网页主动释放节点会记住当前运行实例 `instance_id` 并返回 **`410 Gone`**；正在运行的老 `relay-agent` 收到 `410` 后清空本地 `wg0` Peer 和 `nftables` 映射，自动取消 systemd / Windows 开机自启并以退出码 `0` 退出（`systemd` 须配 `Restart=on-failure`）；而开服客户端随后心跳拿到 `404`/`410` 会立刻停止本地分流并还原 `server.ini`。
-* **运维友好命令与开机自启**：`relay-agent` 与 `host-client` 均支持 `run` / `status` / `stop` / `restart` / `service install|uninstall|start|stop|restart`（Linux systemd + Windows HKCU Run）。
+* **运维友好命令与开机自启**：`relay-agent` 与 `host-client` 均支持 `run` / `status` / `stop` / `restart` / `service install|uninstall|start|stop|restart|status`（Linux systemd + Windows HKCU Run；`relay-agent` 另支持 `release` / `kick`）。
 
 ---
 
 ## 5. 本仓库当前已完成内容（已接入 SQLite、gRPC 推送、WinDivert/wireguard-go 与安全防线）
 
-> ✅ **CI 验证说明**：基线与后续迭代通过 GitHub Actions（[ci.yml](../.github/workflows/ci.yml)）的 `go vet`、`go test -v -race ./...` 及 Linux `amd64/arm64`、Windows `amd64` 交叉编译与打包校验；`web/portal` 同时在本地与 CI 均通过构建校验。
+> ✅ **CI 与发布说明**：日常 push / PR 由 GitHub Actions（[ci.yml](../.github/workflows/ci.yml)）运行 `go vet`、`go test -v -race ./...` 与前端构建校验；打 `v*` Tag 时由 [release.yml](../.github/workflows/release.yml) 自动编译 Linux `amd64/arm64`、Windows `amd64` 完整角色包（含 WinDivert 2.2.2 与前端产物）并发布到 GitHub Releases。
 
 已完成模块：
 - [x] **共享协议、gRPC 推送与基础工具** (`internal/pkg/wgkey`, `internal/pkg/gamespec`, `internal/pkg/proto`, `internal/pkg/pushrpc`, `internal/pkg/identity`, `internal/pkg/svcctl`)：Curve25519 密钥对生成与本地持久化、可扩展游戏模板（支持 `default_ports` 与 `require_port_align`）、统一 DTO（含 `preferred_ports` 指定公网端口冲突校验）、gRPC Server-Streaming 主动推送通道、systemd/Windows 自启与状态控制。
@@ -111,7 +111,7 @@
   - `nft`：原子 `nft -f -` 脚本生成（UDP `@port_to_peer` + 可选 `--allow-tcp` `@tcp_port_to_peer` + 可选 `--allow-egress` 全流量受控出口并硬性屏蔽内网/云元数据 CIDR + SNAT + DNS/静态 Egress 白名单 + `peer_udp_egress/ingress_limit` 与 `peer_tcp_syn_limit` 防洪限速）+ `DryRun` 驱动。
   - `dnsproxy`：纯 Go UDP DNS 代理，实现白名单后缀过滤（`--allow-egress` 时放开通用域名解析）、DNS 线协议解析与 A/AAAA 结果提取回调。
   - `probe`：`HostProber` 隧道探活 + `/ping` HTTP 测速限流端点 + UDP/TCP 安全组回显探针（[LATENCY.md](LATENCY.md)）。
-  - `qos` & `traffic`：`tc` 单 IP 限速 + `vnstat/proc` 月流量配额监控与远程重置。
+  - `qos` & `traffic`：`tc` 对 `wg` 网卡单 IP 出向（中转→房主）限速 + `vnstat/proc` 月流量配额监控与远程重置。
   - `agent`：多实例 `--instance` 隔离、注册/心跳/gRPC 推送秒级对账、僵尸握手清理、CLI `release` / `kick` 指令。
 - [x] **客户端核心与双数据面引擎** (`cmd/host-client`, `internal/client/*`)：
   - `game/dst`：完整的饥荒存档扫描、`cluster.ini` / `server.ini` 解析、`server_port` 预探测避让对齐与退出还原（作为饥荒默认行为）。
@@ -125,9 +125,9 @@
 ## 6. 后续实机验证与演进清单（Next Steps）
 
 ### Milestone 1：实机编译与中转/客户端验证
-1. 在装有 Go 1.25+ 的电脑上执行 `go test -v -race ./...`，或在 GitHub Actions Artifacts 直接下载编译好的二进制与前端包。
-2. 找一台测试用 Linux 云服务器（Ubuntu 22.04/24.04 或 Debian 12），放行 `51820/udp`、`20000-21000/udp`（若启用 `--allow-tcp` 则同时放行 TCP）、`18080/tcp`，运行 `deploy/relay-init/setup-relay.sh` 初始化 `wg0` 与内核参数，启动真实模式（去掉 `--dry-run`）的 `relay-agent` 与 `control-server`。
-3. 分别用 Linux 测试机（`deploy/client-linux/run-dst-in-netns.sh`）与 Windows 家宽主机（`host-client.exe` 同目录放置签名版 `WinDivert.dll` + `WinDivert64.sys`，管理员权限运行）实测 DST 双世界挂载：确认官方大厅显示公益服 IP、路人零安装进服、下洞穴切换、晚高峰丢包重连与端口还原；并可用 `relay-agent --allow-tcp` + `host-client --forward 127.0.0.1:2888` 实测纯用户态 Web 服务公网访问。
+1. 在装有 Go 1.25+ 的电脑上执行 `go test -v -race ./...`，或在 [GitHub Releases](https://github.com/HUGHHUXIAOJUN/dst-wg-relay/releases/latest)（打 `v*` tag 后生成）直接下载按角色和架构打好的完整压缩包（详见 [DEPLOYMENT.md](DEPLOYMENT.md)）。
+2. 找一台测试用 Linux 云服务器（Ubuntu 22.04/24.04 或 Debian 12），放行 `51820/udp`、`20000-21000/udp`（若启用 `--allow-tcp` 则同时放行 TCP）、`18080/tcp`，直接执行一体化脚本 `deploy/relay-init/setup-relay.sh` 完成 `wg0`、内核参数及 `relay-agent` 安装并上线。
+3. 分别用 Linux 测试机（`sudo host-client run` 自动拉起 `dstns` / `wg-dst` 命名空间，或参考独立脚本 `deploy/client-linux/run-dst-in-netns.sh`）与 Windows 家宽主机（`host-client.exe` 同目录放置签名版 `WinDivert.dll` + `WinDivert64.sys`，管理员权限运行）实测 DST 双世界挂载：确认官方大厅显示公益服 IP、路人零安装进服、下洞穴切换、晚高峰丢包重连与端口还原；并可用 `relay-agent --allow-tcp` + `host-client --forward 127.0.0.1:2888` 实测纯用户态 Web 服务公网访问。
 
 ### Milestone 2：生态打磨与高可用扩展
 1. **Steam 运行域名补齐**：抓包核实各区 Steam CM / SDR 运行域名并按需扩充 `gamespec` 或节点自定义模板。

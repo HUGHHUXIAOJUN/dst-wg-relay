@@ -112,7 +112,7 @@
 | 命令 | 说明 |
 | --- | --- |
 | `relay-agent [run] [flags]` | 前台运行中继守护进程（默认子命令，自动加载 `relay-agent.json`） |
-| `relay-agent status [--state-dir ...] [--instance <name>]` | 通过本地 Unix Socket/Named Pipe 控制端查询运行状态、活跃房间与开机自启状态 |
+| `relay-agent status [--state-dir ...] [--instance <name>]` | 通过本地 `127.0.0.1:<随机端口>` HTTP 控制端（地址与凭证记录在 `<state_dir>/<app>.endpoint.json`）查询运行状态、活跃房间与开机自启状态 |
 | `relay-agent stop [--state-dir ...] [--instance <name>]` | 优雅停止后台或 `systemd` 中的节点进程 |
 | `relay-agent restart [--instance <name>]` | 通过服务管理器重启对应节点实例 |
 | `relay-agent release [--instance <name>] [--control URL --node-id ID --enroll-token TOKEN]` | 向控制面发送非优雅销毁指令、踢掉所有房间、停止守护进程并取消开机自启（支持从本地运行态/状态目录自动探测 `control` 与 `node_id`） |
@@ -129,7 +129,7 @@
 | `--nft-table` | `DWR_NFT_TABLE` | `nft_table` | `string` (`""`) | 覆盖 `nftables` 表名（默认按 `dst_relay`、`dst_relay_<instance>` 或 `dst_relay_<wg>` 推导） |
 | `--control` | `DWR_CONTROL_URL` | `control` | `string` (`"http://127.0.0.1:8080"`) | 控制面基础 URL |
 | `--enroll-token` / `--admin-token` | `DWR_ENROLL_TOKEN` / `DWR_ADMIN_TOKEN` | `enroll_token` / `admin_token` | `string` (`"dev-admin-secret"`) | 节点注册接入凭证（从控制面注册登录后获取个人 `EnrollToken`，或管理员 Token） |
-| `--state-dir` | `DWR_STATE_DIR` | `state_dir` | `string` (OS 默认) | 持久化节点密钥 `node_token`、流量累计与本地管理 Socket 目录（Linux 为 `/var/lib/dst-wg-relay` 或 `~/.local/state/dst-wg-relay`） |
+| `--state-dir` | `DWR_STATE_DIR` | `state_dir` | `string` (OS 默认) | 持久化节点密钥 `node_token`、流量累计与本地控制端坐标目录（默认调用 `os.UserConfigDir()`：Linux 通常为 `~/.config/dst-wg-relay`、root 为 `/root/.config/dst-wg-relay`；`systemd` 示例中显式设为 `/var/lib/dst-wg-relay`） |
 | `--node-id` | `DWR_NODE_ID` | `node_id` | `string` (`"relay-01"`) | 全控制面唯一的节点 ID |
 | `--name` | `DWR_NODE_NAME` | `name` | `string` (`"公益测试节点 01"`) | Web 面板展示名称 |
 | `--region` | `DWR_REGION` | `region` | `string` (`"auto"`) | 节点地域/运营商标签；`"auto"` 会根据 `--public-ip` 自动解析地理位置 |
@@ -142,7 +142,7 @@
 | `--port-start` | — | `port_start` | `uint` (`20000`) | 对外可分配公网转发起始端口 |
 | `--port-end` | — | `port_end` | `uint` (`21000`) | 对外可分配公网转发结束端口（同时默认用作控制面可达性探针端口） |
 | `--max-tunnels` | — | `max_tunnels` | `int` (`100`) | 本节点最大并发房间/隧道数 |
-| `--rate-mbps` | — | `rate_mbps` | `int` (`10`) | 单隧道/房间双向带宽上限（Mbps，调用 Linux `tc` 限速；`0` 关闭限速） |
+| `--rate-mbps` | — | `rate_mbps` | `int` (`10`) | 单隧道/房间在 `wg` 网卡出向（中转→客户端）的 Linux `tc` HTB 限速上限（Mbps；传 `0` 可关闭 `tc` 限速并清理已有 root 规则） |
 | `--peer-udp-pps` | — | `peer_udp_pps` | `int` (`5000`) | 单客户端出向 UDP PPS 上限（入向自动放宽 2 倍；`0` 关闭包速率防洪保护） |
 | `--peer-udp-burst` | — | `peer_udp_burst` | `int` (`2000`) | 单客户端出向 UDP 突发包桶大小（入向 2 倍） |
 | `--private` | — | `private` | `bool` (`false`) | 是否注册为私有节点（仅节点所有者凭 Token 可见/申请） |
@@ -268,7 +268,7 @@
 - 新增内置游戏只需往该目录增加 `<game_id>.json`（然后重编控制面与节点）。
 
 ### 7.2 单个预设 / 自定义游戏完整 Schema
-（`internal/pkg/gamespec/presets/*.json` 与节点 `custom_templates_file` 中的 `games[]` 元素通用；自定义文件最外层可为 `{ "note": "...", "games": [ ... ] }` 或纯 `[ ... ]` 数组）
+（`internal/pkg/gamespec/presets/*.json` 与节点 `custom_templates_file` 中的 `games[]` 元素通用；自定义文件最外层可为 `{ "note": "...", "games": [ ... ] }` 或纯 `[ ... ]` 数组，请保存为不带 BOM 的 UTF-8 JSON）
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
@@ -304,15 +304,15 @@
 | `POST /api/v1/auth/login` | 账号密码（支持 `admin`） | 登录获取网页会话（PBKDF2-HMAC-SHA256，连续错误 3 次返回 `423` 锁 1 小时） |
 | `GET /api/v1/auth/me` | 登录 Bearer Token | 获取当前登录用户信息与 `enroll_token` |
 | `GET /api/v1/nodes[?scope=usable\|mine\|public]` | 可选认证 | 列出节点运行态、配额、限速、允许模式开关、实时流量与多维可达性状态 |
-| `POST /api/v1/nodes/register` | 管理员 / EnrollToken | `relay-agent` 注册或更新节点能力、配额、自定义游戏模板及 `node_token` |
+| `POST /api/v1/nodes/register` | 管理员 / EnrollToken（刷新已存在节点也接受 `X-Node-Token`） | `relay-agent` 注册或更新节点能力、配额、自定义游戏模板及 `node_token` |
 | `POST /api/v1/nodes/{id}/heartbeat` | 节点密钥 / 节点主 / 管理员 | 节点上报当前活跃握手、流量字节、`relay_to_host_ms` 与热加载模板状态 |
 | `GET /api/v1/nodes/{id}/snapshot` | 节点密钥 / 节点主 / 管理员 | 节点拉取需同步的 WireGuard Peer、公网端口映射与动态/静态出站白名单快照 |
-| `POST /api/v1/nodes/{id}/reset-traffic` | 节点主 / 管理员 | 触发节点流量累计归零并在下次心跳递增 `reset_seq` |
+| `POST /api/v1/nodes/{id}/reset-traffic` | 节点主 / 管理员 / 节点密钥 | 触发节点流量累计归零并在下次心跳递增 `reset_seq`（离线节点则直接清理） |
 | `DELETE /api/v1/nodes/{id}` | 节点主 / 管理员 / 节点本身 | 带 `X-Relay-Graceful: 1` 优雅下线；不带则强制下线、踢全部房间并对原实例返回 `410 Gone` |
 | `POST /api/v1/nodes/{id}/revoke` | 仅管理员 | 吊销并拉黑节点 ID |
 | `POST /api/v1/nodes/{id}/unrevoke` | 仅管理员 | 解除节点吊销限制 |
 | `POST /api/v1/tunnels/allocate` | 免登录（私有节点需节点主/管理员 Token） | 按 `user_id`、`node_id`、`mode`、`game_id`、`session_key`、`preferred_ports`、`protocols` 等幂等分配隧道与公网端口块 |
-| `POST /api/v1/tunnels/{id}/heartbeat` | `X-Tunnel-Token` / 节点主 / 管理员 | 续约隧道租约并刷新来源公网 IP |
-| `DELETE /api/v1/tunnels/{id}` | `X-Tunnel-Token` / 节点主 / 管理员 | 主动退出或由节点主踢掉房间释放端口 |
+| `POST /api/v1/tunnels/{id}/heartbeat` | `X-Tunnel-Token` / `X-Node-Token` / 节点主 / 管理员 | 续约隧道租约 `expires_at`、刷新来源公网 IP（`X-Tunnel-Token`）并可选补报 `client_rtt_ms` |
+| `DELETE /api/v1/tunnels/{id}` | `X-Tunnel-Token` / `X-Node-Token` / 节点主 / 管理员 | 主动退出或由节点/节点主踢掉房间释放端口 |
 | `GET /api/v1/tunnels` | 管理员 / 可选 | 查看活跃隧道列表与端到端探测延迟 |
-| **gRPC `PushService` (`h2c` 或 `--grpc-listen`)** | 节点密钥 / 管理员 | 服务端向 `relay-agent` 毫秒级推送隧道变更、释放通知与吊销指令（见 [internal/pkg/pushrpc](../internal/pkg/pushrpc)） |
+| **gRPC `dwr.push.v1.RelayControlPush/SubscribeNodeEvents` (`h2c` 或 `--grpc-listen`)** | 节点密钥 / 管理员 | 服务端向 `relay-agent` 毫秒级推送隧道变更、流量重置、释放通知与吊销指令（见 [internal/pkg/pushrpc](../internal/pkg/pushrpc)） |

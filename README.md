@@ -23,6 +23,7 @@
 
 如果你是在新电脑 / 家里继续开发本项目，建议先让 AI 或开发者阅读以下文档：
 
+- **[docs/REFERENCE.md](docs/REFERENCE.md)**（⭐ **全量参数与接口总览，AI/新开发者必读**）：三层架构全量命令行/环境变量/JSON 配置参数表、无参数默认执行行为、JSON 加载与优先级规则、4 大模式对比、游戏规则扩展 Schema 与控制面 HTTP/gRPC 接口清单。
 - **[docs/HANDOFF.md](docs/HANDOFF.md)**：完整前序讨论沉淀、技术决策依据（为什么不用 FRP / Tailscale、饥荒大厅上报与多世界原理、OCI ARM64 兼容性结论）、**当前已实现 vs 待接入清单**与优先级 Roadmap。
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**：三端架构（官网 Control Plane、公益 Relay Node、开服 Host Client）与目录模块职责。
 - **[docs/NETWORK_DESIGN.md](docs/NETWORK_DESIGN.md)**：数据包流转路径（DNAT/SNAT、`nftables` O(1) Map、DNS 联动动态出站白名单防滥用、`WinDivert` 进程分流原理、Linux `sysctl` 基线）。

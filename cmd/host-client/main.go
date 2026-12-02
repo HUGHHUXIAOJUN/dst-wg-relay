@@ -66,15 +66,16 @@ func main() {
 
 func runClient(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	configPathFlag := fs.String("config", envOr("DWR_CONFIG", ""), "Optional JSON preset config (auto-loads host-client.json beside exe or in cwd)")
 	controlURL := fs.String("control", envOr("DWR_CONTROL_URL", "http://127.0.0.1:8080"), "Control plane base URL")
 	authToken := fs.String("token", envOr("DWR_TOKEN", ""), "Optional user/enroll token (required when connecting to a private relay node)")
 	stateDir := fs.String("state-dir", envOr("DWR_STATE_DIR", identity.DefaultStateDir()), "Directory for persistent device key and status files")
-	userID := fs.String("user", defaultUserID(), "User ID / host identifier")
-	nodeID := fs.String("node", "", "Preferred relay node ID (empty picks first online node)")
-	gameID := fs.String("game", "dst", "Game profile ID (see /api/v1/games; ignored when --forward is set)")
+	userID := fs.String("user", envOr("DWR_USER", defaultUserID()), "User ID / host identifier")
+	nodeID := fs.String("node", envOr("DWR_NODE", ""), "Preferred relay node ID (empty picks first online node)")
+	gameID := fs.String("game", envOr("DWR_GAME", "dst"), "Game profile ID (see /api/v1/games; ignored when --forward is set)")
 	sessionFlag := fs.String("session", envOr("DWR_SESSION", ""), "Optional persistent session key for port reuse across reconnects")
 	shards := fs.Int("shards", 0, "Number of ports/shards to request (0 uses game default or discovered cluster count)")
-	clusterDir := fs.String("cluster-dir", "", "Optional path to a specific DST Cluster folder (e.g. .../Cluster_1) to align ports automatically")
+	clusterDir := fs.String("cluster-dir", envOr("DWR_CLUSTER_DIR", ""), "Optional path to a specific DST Cluster folder (e.g. .../Cluster_1) to align ports automatically")
 	restoreOnExit := fs.Bool("restore-on-exit", true, "Restore original DST server.ini ports when host-client exits")
 	socks5Listen := fs.String("socks5", envOr("DWR_SOCKS5", ""), "Run local RFC1928 SOCKS5 egress gateway (e.g. 127.0.0.1:10808 or :10808; requires relay --allow-egress)")
 	socks5Auth := fs.String("socks5-auth", envOr("DWR_SOCKS5_AUTH", ""), "Optional user:password authentication for local SOCKS5 gateway")
@@ -94,33 +95,49 @@ func runClient(args []string) {
 	fs.Var(&procNameArg, "process-names", "Optional extra executable names for WinDivert process split-tunneling (e.g. PalServer.exe,java.exe)")
 	_ = fs.Parse(args)
 
-	if len(forwardSpecs) == 0 {
-		if envFwd := strings.TrimSpace(os.Getenv("DWR_FORWARDS")); envFwd != "" {
-			_ = forwardSpecs.Set(envFwd)
-		}
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	exePath, _ := os.Executable()
+	workDir, _ := os.Getwd()
+	cfgPath, hasCfg, err := resolveConfigPath(*configPathFlag, exePath, workDir)
+	if err != nil {
+		logger.Error("invalid --config preset file", "err", err)
+		os.Exit(2)
 	}
-	if len(localPortArg) == 0 {
-		if envLP := strings.TrimSpace(os.Getenv("DWR_LOCAL_PORTS")); envLP != "" {
-			_ = localPortArg.Set(envLP)
+	var loadedCfg *ClientConfig
+	if hasCfg {
+		parsedCfg, err := loadClientConfig(cfgPath)
+		if err != nil {
+			logger.Error("failed to load preset config", "path", cfgPath, "err", err)
+			os.Exit(2)
 		}
-	}
-	if len(publicPortArg) == 0 {
-		if envPP := strings.TrimSpace(os.Getenv("DWR_PUBLIC_PORTS")); envPP != "" {
-			_ = publicPortArg.Set(envPP)
-		}
-	}
-	if len(protoArg) == 0 {
-		if envPr := strings.TrimSpace(os.Getenv("DWR_PROTO")); envPr != "" {
-			_ = protoArg.Set(envPr)
-		}
-	}
-	if len(procNameArg) == 0 {
-		if envProc := strings.TrimSpace(os.Getenv("DWR_PROCESS_NAMES")); envProc != "" {
-			_ = procNameArg.Set(envProc)
-		}
+		loadedCfg = &parsedCfg
+		logger.Info("loaded client preset config", "path", cfgPath)
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	applyConfigPrecedence(
+		fs,
+		loadedCfg,
+		controlURL,
+		authToken,
+		stateDir,
+		userID,
+		nodeID,
+		gameID,
+		sessionFlag,
+		shards,
+		clusterDir,
+		restoreOnExit,
+		socks5Listen,
+		socks5Auth,
+		egressDNS,
+		dryRun,
+		&forwardSpecs,
+		&localPortArg,
+		&publicPortArg,
+		&protoArg,
+		&procNameArg,
+	)
 
 	forwardTargets, err := tunnel.ParseForwardSpecs(forwardSpecs)
 	if err != nil {
@@ -522,8 +539,9 @@ func handleServiceCmd(args []string) {
 
 func printUsage() {
 	fmt.Print(`Usage:
-  host-client [run] [flags]             Connect to relay (default game alignment, port-rewrite NAT, --forward, or --socks5)
+  host-client [run] [flags]             Connect to relay (supports auto-loading host-client.json or --config)
                                         Examples:
+                                          host-client --config host-client.json
                                           host-client --cluster-dir ".../Cluster_1"
                                           host-client --game palworld --node my-relay
                                           host-client --game mc --local-ports 25565 --public-ports 20025 --proto tcp --process-names java.exe

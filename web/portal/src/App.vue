@@ -113,7 +113,8 @@ const cmdAllowEgress = ref(false)
 const cmdCustomTemplates = ref(false)
 const cmdCustomNote = ref('')
 
-// 节点详情内的客户端启动命令生成器
+// 节点详情内的客户端启动命令 & JSON 预设生成器
+const clientOutputTab = ref<'cli' | 'json'>('cli')
 const clientMode = ref<'game_dst' | 'game_custom' | 'port_forward' | 'socks5_gateway'>('game_dst')
 const clientDstClusterDir = ref('')
 const clientGameId = ref('palworld')
@@ -123,6 +124,18 @@ const clientProto = ref('udp')
 const clientProcessNames = ref('')
 const clientForwardTarget = ref('127.0.0.1:2888')
 const clientSocksAddr = ref('127.0.0.1:10808')
+const clientSocksAuth = ref('')
+
+function splitCommaTokens(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+function parsePortConfigList(raw: string): Array<number | string> {
+  return splitCommaTokens(raw).map((tok) => (/^\d+$/.test(tok) ? Number(tok) : tok))
+}
 
 const selectedNodeAvailableGames = computed<GameProfile[]>(() => {
   const merged = new Map<string, GameProfile>()
@@ -179,9 +192,57 @@ const generatedClientCommand = computed(() => {
       break
     case 'socks5_gateway':
       parts.push(`--socks5 ${quoteArg(clientSocksAddr.value.trim() || '127.0.0.1:10808')}`)
+      if (clientSocksAuth.value.trim()) {
+        parts.push(`--socks5-auth ${quoteArg(clientSocksAuth.value.trim())}`)
+      }
       break
   }
   return parts.join(' \\\n  ')
+})
+
+const generatedClientConfigJSON = computed(() => {
+  const node = selectedNode.value
+  if (!node) return ''
+  const cfg: Record<string, unknown> = {
+    control: window.location.origin,
+    node: node.node_id,
+  }
+  if (node.is_private) {
+    cfg.token = currentUser.value?.enroll_token || '<你的EnrollToken>'
+  }
+  switch (clientMode.value) {
+    case 'game_dst':
+      cfg.game = 'dst'
+      cfg.cluster_dir = clientDstClusterDir.value.trim() || '~/Documents/Klei/DoNotStarveTogether/Cluster_1'
+      break
+    case 'game_custom': {
+      cfg.game = clientGameId.value.trim() || 'palworld'
+      const lp = parsePortConfigList(clientLocalPorts.value)
+      if (lp.length > 0) cfg.local_ports = lp
+      const pp = parsePortConfigList(clientPublicPorts.value)
+      if (pp.length > 0) cfg.public_ports = pp
+      if (clientProto.value && clientProto.value !== 'udp') {
+        cfg.proto = [clientProto.value]
+      }
+      const pn = splitCommaTokens(clientProcessNames.value)
+      if (pn.length > 0) cfg.process_names = pn
+      break
+    }
+    case 'port_forward': {
+      const fwds = splitCommaTokens(clientForwardTarget.value.trim() || '127.0.0.1:2888')
+      cfg.forwards = fwds
+      const pp = parsePortConfigList(clientPublicPorts.value)
+      if (pp.length > 0) cfg.public_ports = pp
+      break
+    }
+    case 'socks5_gateway':
+      cfg.socks5 = clientSocksAddr.value.trim() || '127.0.0.1:10808'
+      if (clientSocksAuth.value.trim()) {
+        cfg.socks5_auth = clientSocksAuth.value.trim()
+      }
+      break
+  }
+  return JSON.stringify(cfg, null, 2)
 })
 
 const generatedRunCommand = computed(() => {
@@ -260,6 +321,19 @@ async function copyText(text: string, label: string) {
   } catch {
     noticeMsg.value = `请手动全选复制${label}`
   }
+}
+
+function downloadTextFile(filename: string, content: string, label: string) {
+  const blob = new Blob([content + '\n'], { type: 'application/json;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+  noticeMsg.value = `已下载 ${filename}（请放在 host-client.exe 同目录使用${label ? `，${label}` : ''}）`
 }
 
 const manageableNodeIds = computed(() => {
@@ -1049,13 +1123,23 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
           </div>
         </div>
 
-        <!-- 针对该节点一键生成并复制 host-client 启动命令 -->
+        <!-- 针对该节点一键生成并复制 host-client 启动命令或 host-client.json 预设 -->
         <div style="margin-bottom: 16px; border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 8px; padding: 12px; background: rgba(12, 74, 110, 0.22)">
           <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px">
-            <strong style="font-size: 13px">连接此节点的客户端命令（host-client 一键复制）</strong>
-            <button class="btn btn-primary" @click="copyText(generatedClientCommand, '客户端启动命令')">
-              复制客户端命令
-            </button>
+            <strong style="font-size: 13px">连接此节点的客户端配置（命令行 / host-client.json 双击即用）</strong>
+            <div style="display: flex; flex-wrap: wrap; gap: 6px">
+              <button v-if="clientOutputTab === 'cli'" class="btn btn-primary" @click="copyText(generatedClientCommand, '客户端启动命令')">
+                复制客户端命令
+              </button>
+              <template v-else>
+                <button class="btn" @click="copyText(generatedClientConfigJSON, 'host-client.json 配置')">
+                  复制 JSON 配置
+                </button>
+                <button class="btn btn-primary" @click="downloadTextFile('host-client.json', generatedClientConfigJSON, '双击 exe 即生效')">
+                  下载 host-client.json
+                </button>
+              </template>
+            </div>
           </div>
           <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px">
             <button :class="['btn', clientMode === 'game_dst' ? 'btn-active' : '']" @click="clientMode = 'game_dst'">
@@ -1126,6 +1210,10 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
               <span>本地 SOCKS5 监听地址 (--socks5)</span>
               <input v-model="clientSocksAddr" class="input" placeholder="127.0.0.1:10808" />
             </label>
+            <label class="form-label">
+              <span>SOCKS5 账号密码 (--socks5-auth，可选)</span>
+              <input v-model="clientSocksAuth" class="input" placeholder="留空免认证，或填写 user:password" />
+            </label>
           </div>
 
           <div v-if="(clientMode === 'port_forward' && !clientForwardTarget.trim().toLowerCase().startsWith('udp:') && !selectedNode.allow_tcp) || (clientMode === 'game_custom' && (clientProto === 'tcp' || clientProto === 'both') && !selectedNode.allow_tcp)" style="font-size: 12px; color: #fcd34d; margin-bottom: 6px">
@@ -1135,7 +1223,15 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
             注意：当前节点未开启 <span class="mono">--allow-egress</span>，SOCKS5 出口网关申请将被控制面拒绝。
           </div>
 
-          <pre class="code-block" style="margin-top: 6px">{{ generatedClientCommand }}</pre>
+          <div style="display: flex; gap: 6px; margin-top: 8px; margin-bottom: 6px">
+            <button :class="['btn', clientOutputTab === 'cli' ? 'btn-active' : '']" @click="clientOutputTab = 'cli'">
+              CLI 命令行
+            </button>
+            <button :class="['btn', clientOutputTab === 'json' ? 'btn-active' : '']" @click="clientOutputTab = 'json'">
+              host-client.json 预设（放 exe 同目录双击运行）
+            </button>
+          </div>
+          <pre class="code-block" style="margin-top: 4px">{{ clientOutputTab === 'cli' ? generatedClientCommand : generatedClientConfigJSON }}</pre>
         </div>
 
         <!-- 挂载在该节点下的活跃房间 -->

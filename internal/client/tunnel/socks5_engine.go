@@ -21,21 +21,21 @@ import (
 )
 
 const (
-	socks5Ver           = 0x05
-	socks5AuthNone      = 0x00
-	socks5AuthUserPass  = 0x02
-	socks5AuthNoAccept  = 0xFF
-	socks5CmdConnect    = 0x01
-	socks5CmdUDPAssoc   = 0x03
-	socks5AtypIPv4      = 0x01
-	socks5AtypDomain    = 0x03
-	socks5AtypIPv6      = 0x04
-	socks5RepSuccess    = 0x00
-	socks5RepGeneral    = 0x01
-	socks5RepNotAllowed = 0x02
-	socks5RepUnreach    = 0x03
-	socks5RepCmdUnsupp  = 0x07
-	socks5RepAddrUnsupp = 0x08
+	socks5Ver           byte = 0x05
+	socks5AuthNone      byte = 0x00
+	socks5AuthUserPass  byte = 0x02
+	socks5AuthNoAccept  byte = 0xFF
+	socks5CmdConnect    byte = 0x01
+	socks5CmdUDPAssoc   byte = 0x03
+	socks5AtypIPv4      byte = 0x01
+	socks5AtypDomain    byte = 0x03
+	socks5AtypIPv6      byte = 0x04
+	socks5RepSuccess    byte = 0x00
+	socks5RepGeneral    byte = 0x01
+	socks5RepNotAllowed byte = 0x02
+	socks5RepUnreach    byte = 0x03
+	socks5RepCmdUnsupp  byte = 0x07
+	socks5RepAddrUnsupp byte = 0x08
 )
 
 var (

@@ -72,6 +72,7 @@ func runClient(args []string) {
 	stateDir := fs.String("state-dir", envOr("DWR_STATE_DIR", identity.DefaultStateDir()), "Directory for persistent device key and status files")
 	userID := fs.String("user", envOr("DWR_USER", defaultUserID()), "User ID / host identifier")
 	nodeID := fs.String("node", envOr("DWR_NODE", ""), "Preferred relay node ID (empty picks first online node)")
+	netnsName := fs.String("netns", envOr("DWR_NETNS", "dstns"), "Linux network namespace name for isolated game hosting (Linux game mode)")
 	gameID := fs.String("game", envOr("DWR_GAME", "dst"), "Game profile ID (see /api/v1/games; ignored when --forward is set)")
 	sessionFlag := fs.String("session", envOr("DWR_SESSION", ""), "Optional persistent session key for port reuse across reconnects")
 	shards := fs.Int("shards", 0, "Number of ports/shards to request (0 uses game default or discovered cluster count)")
@@ -123,6 +124,7 @@ func runClient(args []string) {
 		stateDir,
 		userID,
 		nodeID,
+		netnsName,
 		gameID,
 		sessionFlag,
 		shards,
@@ -319,7 +321,7 @@ func runClient(args []string) {
 	case mode == proto.TunnelModePortForward:
 		engine = &tunnel.ForwardEngine{Targets: forwardTargets, Logger: logger}
 	default:
-		engine = &tunnel.WireGuardEngine{Logger: logger}
+		engine = tunnel.NewGameProcessEngine(*netnsName, logger)
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

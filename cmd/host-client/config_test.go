@@ -137,7 +137,7 @@ func TestApplyConfigPrecedenceAndCLIModeOverride(t *testing.T) {
 	t.Setenv("DWR_FORWARDS", "")
 
 	newFlags := func(args []string) (
-		*flag.FlagSet, *string, *string, *string, *string, *string, *string, *string,
+		*flag.FlagSet, *string, *string, *string, *string, *string, *string, *string, *string,
 		*int, *string, *bool, *string, *string, *string, *bool,
 		*stringListFlag, *stringListFlag, *stringListFlag, *stringListFlag, *stringListFlag,
 	) {
@@ -147,6 +147,7 @@ func TestApplyConfigPrecedenceAndCLIModeOverride(t *testing.T) {
 		sd := fs.String("state-dir", "/tmp/state", "")
 		u := fs.String("user", "default-u", "")
 		n := fs.String("node", "", "")
+		ns := fs.String("netns", "dstns", "")
 		g := fs.String("game", "dst", "")
 		sess := fs.String("session", "", "")
 		sh := fs.Int("shards", 0, "")
@@ -165,7 +166,7 @@ func TestApplyConfigPrecedenceAndCLIModeOverride(t *testing.T) {
 		if err := fs.Parse(args); err != nil {
 			t.Fatal(err)
 		}
-		return fs, c, tok, sd, u, n, g, sess, sh, cd, roe, s5, s5a, dns, dr, &fwd, &lp, &pp, &pr, &pn
+		return fs, c, tok, sd, u, n, ns, g, sess, sh, cd, roe, s5, s5a, dns, dr, &fwd, &lp, &pp, &pr, &pn
 	}
 
 	shardsTwo := 2
@@ -179,15 +180,15 @@ func TestApplyConfigPrecedenceAndCLIModeOverride(t *testing.T) {
 	}
 
 	// 1) Pure config with empty CLI args -> uses config values
-	fs, c, tok, sd, u, n, g, sess, sh, cd, roe, s5, s5a, dns, dr, fwd, lp, pp, pr, pn := newFlags(nil)
-	applyConfigPrecedence(fs, cfg, c, tok, sd, u, n, g, sess, sh, cd, roe, s5, s5a, dns, dr, fwd, lp, pp, pr, pn)
+	fs, c, tok, sd, u, n, ns, g, sess, sh, cd, roe, s5, s5a, dns, dr, fwd, lp, pp, pr, pn := newFlags(nil)
+	applyConfigPrecedence(fs, cfg, c, tok, sd, u, n, ns, g, sess, sh, cd, roe, s5, s5a, dns, dr, fwd, lp, pp, pr, pn)
 	if *c != "http://1.95.127.5:8080" || *n != "relay-01" || !*dr || !reflect.DeepEqual([]string(*fwd), []string{"127.0.0.1:2888"}) {
 		t.Fatalf("expected config values, got c=%q n=%q dr=%v fwd=%v", *c, *n, *dr, *fwd)
 	}
 
 	// 2) CLI --socks5 overrides JSON forwards cleanly without conflicting mode collision
-	fs, c, tok, sd, u, n, g, sess, sh, cd, roe, s5, s5a, dns, dr, fwd, lp, pp, pr, pn = newFlags([]string{"--socks5", "127.0.0.1:10808"})
-	applyConfigPrecedence(fs, cfg, c, tok, sd, u, n, g, sess, sh, cd, roe, s5, s5a, dns, dr, fwd, lp, pp, pr, pn)
+	fs, c, tok, sd, u, n, ns, g, sess, sh, cd, roe, s5, s5a, dns, dr, fwd, lp, pp, pr, pn = newFlags([]string{"--socks5", "127.0.0.1:10808"})
+	applyConfigPrecedence(fs, cfg, c, tok, sd, u, n, ns, g, sess, sh, cd, roe, s5, s5a, dns, dr, fwd, lp, pp, pr, pn)
 	if *s5 != "127.0.0.1:10808" || len(*fwd) != 0 || *c != "http://1.95.127.5:8080" {
 		t.Fatalf("expected CLI --socks5 override keeping control URL and clearing JSON forwards, got s5=%q fwd=%v c=%q", *s5, *fwd, *c)
 	}

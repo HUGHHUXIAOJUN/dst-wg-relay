@@ -19,6 +19,7 @@ type ClientConfig struct {
 	StateDir      string             `json:"state_dir,omitempty"`
 	User          string             `json:"user,omitempty"`
 	Node          string             `json:"node,omitempty"`
+	Netns         string             `json:"netns,omitempty"`
 	Game          string             `json:"game,omitempty"`
 	Session       string             `json:"session,omitempty"`
 	Shards        *int               `json:"shards,omitempty"`
@@ -72,6 +73,7 @@ func applyConfigPrecedence(
 	cliStateDir *string,
 	cliUser *string,
 	cliNode *string,
+	cliNetns *string,
 	cliGame *string,
 	cliSession *string,
 	cliShards *int,
@@ -123,6 +125,7 @@ func applyConfigPrecedence(
 		jsoncfg.PickString(cliSet["state-dir"], cliStateDir, "DWR_STATE_DIR", effectiveCfg.StateDir)
 		jsoncfg.PickString(cliSet["user"], cliUser, "DWR_USER", effectiveCfg.User)
 		jsoncfg.PickString(cliSet["node"], cliNode, "DWR_NODE", effectiveCfg.Node)
+		jsoncfg.PickString(cliSet["netns"], cliNetns, "DWR_NETNS", effectiveCfg.Netns)
 		jsoncfg.PickString(cliSet["game"], cliGame, "DWR_GAME", effectiveCfg.Game)
 		jsoncfg.PickString(cliSet["session"], cliSession, "DWR_SESSION", effectiveCfg.Session)
 		jsoncfg.PickString(cliSet["cluster-dir"], cliClusterDir, "DWR_CLUSTER_DIR", effectiveCfg.ClusterDir)

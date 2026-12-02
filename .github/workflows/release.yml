@@ -1,0 +1,171 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      note:
+        description: 'Optional note for manual packaging test (GitHub Release is only published on v* tag pushes)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.25'
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: web/portal/pnpm-lock.yaml
+
+      - name: Vet and Test Go
+        run: |
+          go vet ./...
+          go test -v -race ./...
+
+      - name: Build Web Portal
+        working-directory: web/portal
+        run: |
+          pnpm install
+          pnpm build
+
+      - name: Cross-Compile Binaries
+        run: |
+          mkdir -p build/bin
+          for arch in amd64 arm64; do
+            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "build/bin/control-server-linux-${arch}" ./cmd/control-server
+            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "build/bin/relay-agent-linux-${arch}" ./cmd/relay-agent
+            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "build/bin/host-client-linux-${arch}" ./cmd/host-client
+          done
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/bin/host-client-windows-amd64.exe ./cmd/host-client
+
+      - name: Download & Verify Official WinDivert 2.2.2 x64
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/WinDivert-2.2.2-A.zip https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip
+          echo "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15  /tmp/WinDivert-2.2.2-A.zip" | sha256sum -c -
+          unzip -q -o /tmp/WinDivert-2.2.2-A.zip -d /tmp/windivert
+          cp /tmp/windivert/WinDivert-2.2.2-A/x64/WinDivert.dll build/WinDivert.dll
+          cp /tmp/windivert/WinDivert-2.2.2-A/x64/WinDivert64.sys build/WinDivert64.sys
+          cp /tmp/windivert/WinDivert-2.2.2-A/LICENSE build/WinDivert-LICENSE.txt
+
+      - name: Package Complete Role Archives
+        run: |
+          set -euo pipefail
+          mkdir -p release build/stage
+
+          # 1. Control Panel (Layer 1) complete archives: linux-amd64 / linux-arm64
+          for arch in amd64 arm64; do
+            pkg="dst-wg-relay-panel-linux-${arch}"
+            dir="build/stage/${pkg}"
+            mkdir -p "${dir}/web/portal" "${dir}/deploy/systemd"
+            cp "build/bin/control-server-linux-${arch}" "${dir}/control-server"
+            chmod +x "${dir}/control-server"
+            cp -r web/portal/dist "${dir}/web/portal/dist"
+            printf '{\n  "comment": "复制为 control-server.json（建议 chmod 600）后即可直接运行 ./control-server",\n  "listen": ":8080",\n  "data": "./data/control.db",\n  "web_dir": "./web/portal/dist",\n  "admin_token": "<替换为你的AdminToken>",\n  "reachability_probe": true\n}\n' > "${dir}/control-server.example.json"
+            cp deploy/systemd/control-server.example.json "${dir}/deploy/systemd/"
+            cp deploy/systemd/control-server.service "${dir}/deploy/systemd/"
+            cp README.md "${dir}/"
+            if [[ -f docs/DEPLOYMENT.md ]]; then
+              mkdir -p "${dir}/docs"
+              cp docs/DEPLOYMENT.md "${dir}/docs/"
+            fi
+            tar -C build/stage -czf "release/${pkg}.tar.gz" "${pkg}"
+          done
+
+          # 2. Relay Node (Layer 2) complete archives: linux-amd64 / linux-arm64
+          for arch in amd64 arm64; do
+            pkg="dst-wg-relay-node-linux-${arch}"
+            dir="build/stage/${pkg}"
+            mkdir -p "${dir}"
+            cp "build/bin/relay-agent-linux-${arch}" "${dir}/relay-agent"
+            chmod +x "${dir}/relay-agent"
+            cp deploy/relay-init/setup-relay.sh "${dir}/setup-relay.sh"
+            sed -i 's/\r$//' "${dir}/setup-relay.sh"
+            chmod +x "${dir}/setup-relay.sh"
+            cp deploy/relay-init/sysctl.conf "${dir}/sysctl.conf"
+            cp deploy/systemd/relay-agent.example.json "${dir}/relay-agent.example.json"
+            cp deploy/systemd/relay-agent.service "${dir}/relay-agent.service"
+            cp README.md "${dir}/"
+            if [[ -f docs/DEPLOYMENT.md ]]; then
+              mkdir -p "${dir}/docs"
+              cp docs/DEPLOYMENT.md "${dir}/docs/"
+            fi
+            tar -C build/stage -czf "release/${pkg}.tar.gz" "${pkg}"
+          done
+
+          # 3. Host Client (Layer 3) complete archive: windows-amd64 (.zip with WinDivert)
+          win_pkg="dst-wg-relay-client-windows-amd64"
+          win_dir="build/stage/${win_pkg}"
+          mkdir -p "${win_dir}"
+          cp build/bin/host-client-windows-amd64.exe "${win_dir}/host-client.exe"
+          cp build/WinDivert.dll build/WinDivert64.sys build/WinDivert-LICENSE.txt "${win_dir}/"
+          cp deploy/client-windows/host-client.example.json "${win_dir}/host-client.example.json"
+          cp README.md "${win_dir}/"
+          if [[ -f docs/DEPLOYMENT.md ]]; then
+            mkdir -p "${win_dir}/docs"
+            cp docs/DEPLOYMENT.md "${win_dir}/docs/"
+          fi
+          (cd build/stage && zip -qr "../../release/${win_pkg}.zip" "${win_pkg}")
+
+          # 4. Host Client (Layer 3) complete archives: linux-amd64 / linux-arm64
+          for arch in amd64 arm64; do
+            pkg="dst-wg-relay-client-linux-${arch}"
+            dir="build/stage/${pkg}"
+            mkdir -p "${dir}"
+            cp "build/bin/host-client-linux-${arch}" "${dir}/host-client"
+            chmod +x "${dir}/host-client"
+            cp deploy/client-linux/run-dst-in-netns.sh "${dir}/run-dst-in-netns.sh"
+            sed -i 's/\r$//' "${dir}/run-dst-in-netns.sh"
+            chmod +x "${dir}/run-dst-in-netns.sh"
+            cp deploy/client-windows/host-client.example.json "${dir}/host-client.example.json"
+            cp README.md "${dir}/"
+            if [[ -f docs/DEPLOYMENT.md ]]; then
+              mkdir -p "${dir}/docs"
+              cp docs/DEPLOYMENT.md "${dir}/docs/"
+            fi
+            tar -C build/stage -czf "release/${pkg}.tar.gz" "${pkg}"
+          done
+
+          (cd release && sha256sum * > SHA256SUMS.txt)
+          ls -lh release
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" release/* --clobber
+          else
+            gh release create "${tag}" release/* \
+              --title "dst-wg-relay ${tag}" \
+              --generate-notes
+          fi
+
+      - name: Upload Packaging Preview Artifact (Manual Dispatch Only)
+        if: github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v7
+        with:
+          name: dst-wg-relay-release-preview
+          path: release/
+          if-no-files-found: error
+          retention-days: 7

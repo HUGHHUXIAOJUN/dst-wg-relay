@@ -1,5 +1,5 @@
 {
-  "comment": "重命名为 host-client.json 并放在 host-client-windows-amd64.exe 同目录即可双击运行（按需删留模式字段）",
+  "comment": "重命名为 host-client.json 并放在 host-client.exe 同目录即可双击运行（按需删留模式字段）",
   "control": "http://1.95.127.5:8080",
   "node": "relay-01",
   "forwards": [

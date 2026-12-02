@@ -18,6 +18,38 @@ import {
   type TunnelLease,
 } from './api'
 
+const GITHUB_REPO_URL = 'https://github.com/HUGHHUXIAOJUN/dst-wg-relay'
+const THEME_STORAGE_KEY = 'dwr_theme'
+
+function detectInitialTheme(): 'dark' | 'light' {
+  try {
+    const attr = document.documentElement.getAttribute('data-theme')
+    if (attr === 'light' || attr === 'dark') return attr
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY)
+    if (saved === 'light' || saved === 'dark') return saved
+    if (window.matchMedia?.('(prefers-color-scheme: light)').matches) return 'light'
+  } catch {
+    // ignore storage errors
+  }
+  return 'dark'
+}
+
+const theme = ref<'dark' | 'light'>(detectInitialTheme())
+
+function applyTheme(next: 'dark' | 'light') {
+  theme.value = next
+  document.documentElement.setAttribute('data-theme', next)
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, next)
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function toggleTheme() {
+  applyTheme(theme.value === 'dark' ? 'light' : 'dark')
+}
+
 const currentUser = ref<AuthUser | null>(null)
 const nodeScope = ref<'usable' | 'mine' | 'public'>('usable')
 const nodes = ref<RelayNode[]>([])
@@ -254,6 +286,11 @@ const generatedRunCommand = computed(() => {
   const region = (cmdRegion.value || '').trim() || 'auto'
   const pubIP = (cmdPublicIP.value || '').trim() || '<中转机公网IP>'
 
+  const parsedRate =
+    typeof cmdRateMbps.value === 'number' && Number.isFinite(cmdRateMbps.value) && cmdRateMbps.value >= 0
+      ? cmdRateMbps.value
+      : 10
+
   const parts = [
     'relay-agent run',
     `--control ${quoteArg(ctrl)}`,
@@ -265,7 +302,7 @@ const generatedRunCommand = computed(() => {
     `--port-start ${cmdPortStart.value || 20000}`,
     `--port-end ${cmdPortEnd.value || 21000}`,
     `--max-tunnels ${cmdMaxTunnels.value || 100}`,
-    `--rate-mbps ${cmdRateMbps.value ?? 10}`,
+    `--rate-mbps ${parsedRate}`,
     `--idle-timeout ${quoteArg((cmdIdleTimeout.value || 'never').trim() || 'never')}`,
     `--traffic-mode ${quoteArg(cmdTrafficMode.value || 'auto')}`,
   ]
@@ -299,6 +336,11 @@ const generatedRelayConfigJSON = computed(() => {
   const region = (cmdRegion.value || '').trim() || 'auto'
   const pubIP = (cmdPublicIP.value || '').trim() || '<中转机公网IP>'
 
+  const parsedRate =
+    typeof cmdRateMbps.value === 'number' && Number.isFinite(cmdRateMbps.value) && cmdRateMbps.value >= 0
+      ? cmdRateMbps.value
+      : 10
+
   const cfg: Record<string, unknown> = {
     control: ctrl,
     enroll_token: token,
@@ -309,7 +351,7 @@ const generatedRelayConfigJSON = computed(() => {
     port_start: cmdPortStart.value || 20000,
     port_end: cmdPortEnd.value || 21000,
     max_tunnels: cmdMaxTunnels.value || 100,
-    rate_mbps: cmdRateMbps.value ?? 10,
+    rate_mbps: parsedRate,
     idle_timeout: (cmdIdleTimeout.value || 'never').trim() || 'never',
     traffic_mode: cmdTrafficMode.value || 'auto',
     private: cmdPrivate.value,
@@ -718,6 +760,7 @@ function nodeTrafficPercent(node: RelayNode): number {
 }
 
 onMounted(() => {
+  applyTheme(theme.value)
   void refreshAll()
 })
 </script>
@@ -735,6 +778,27 @@ onMounted(() => {
         <span :class="['badge', backendOnline ? 'badge-ok' : 'badge-off']">
           {{ backendOnline ? '控制面在线' : '未连接控制面 (本地预览)' }}
         </span>
+        <a
+          class="btn"
+          :href="GITHUB_REPO_URL"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="查看 GitHub 开源仓库、下载安装包与使用说明"
+        >
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true">
+            <path
+              d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8"
+            />
+          </svg>
+          GitHub 仓库
+        </a>
+        <button
+          class="btn"
+          :title="theme === 'dark' ? '切换到白色（浅色）主题' : '切换到黑色（深色）主题'"
+          @click="toggleTheme"
+        >
+          {{ theme === 'dark' ? '☀ 白色主题' : '🌙 黑色主题' }}
+        </button>
         <button
           class="btn"
           :disabled="probing || loading || !backendOnline || probeCooldown > 0"
@@ -796,7 +860,7 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
         </div>
       </div>
 
-      <div style="margin-top: 8px; font-size: 12px; color: #d1fae5; line-height: 1.6">
+      <div style="margin-top: 8px; font-size: 12px; line-height: 1.6">
         <strong>安全组 / 防火墙放行提示：</strong>
         接入前请在云服务器安全组及系统防火墙（ufw/firewalld）放行入站端口：
         <span class="mono">51820/udp</span>（WireGuard 隧道）、
@@ -804,7 +868,7 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
         <span class="mono">18080/tcp</span>（或反向代理 <span class="mono">443/tcp</span>，用于延迟探测）；并保持默认出站放行。
       </div>
 
-      <div v-if="showCmdBuilder" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(52, 211, 153, 0.25)">
+      <div v-if="showCmdBuilder" class="info-divider" style="margin-top: 12px; padding-top: 12px">
         <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px">
           <div style="font-size: 12px; opacity: 0.9">
             修改下方参数会实时更新配置（去掉 <span class="mono">--private</span> 即公共节点；含 Token 的 JSON 建议 <span class="mono">chmod 600</span>）：
@@ -905,7 +969,7 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
           <input v-model="cmdCustomNote" class="input" placeholder="如：额外支持泰拉瑞亚/我的世界、放行某联机API IP" />
         </label>
 
-        <div style="margin-top: 10px; font-size: 12px; color: #a7f3d0; line-height: 1.7">
+        <div class="info-subtext" style="margin-top: 10px">
           <strong>常用补充参数：</strong>
           <span class="mono">--custom-templates-url &lt;在线JSON地址&gt;</span>（在线拉取额外游戏/IP配置，按节点隔离）、
           <span class="mono">--client-offline-ttl 3m</span>（开服客户端退出/失联后自动回收名额时间，始终生效）。
@@ -1059,7 +1123,7 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
             <div>开放端口池：<span class="mono">{{ selectedNode.port_range_start }}-{{ selectedNode.port_range_end }}</span></div>
             <div>
               房间容量：<strong>{{ selectedNode.active_tunnels }}</strong> / {{ selectedNode.max_tunnels }} ·
-              单房上限 <strong>{{ selectedNode.rate_limit_mbps || 10 }} Mbps</strong>
+              单房上限 <strong>{{ selectedNode.rate_limit_mbps === 0 ? '不限速' : `${selectedNode.rate_limit_mbps ?? 10} Mbps` }}</strong>
             </div>
             <div>你 → 节点延迟：<strong class="mono">{{ selectedNode.online ? formatUserToRelay(selectedNode.node_id) : '离线' }}</strong></div>
             <div style="margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--panel-border)">
@@ -1116,7 +1180,7 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
                 {{ selectedNode.custom_templates_enabled ? '已开启' : '未开启（默认模板）' }}
               </span>
             </div>
-            <div v-if="selectedNode.custom_templates_note" style="margin-top: 4px; color: #d1fae5">
+            <div v-if="selectedNode.custom_templates_note" class="info-subtext" style="margin-top: 4px">
               放行说明：{{ selectedNode.custom_templates_note }}
             </div>
           </div>
@@ -1155,7 +1219,8 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
         <!-- 若该节点开启并加载了自定义游戏/服务模板，显示明细 -->
         <div
           v-if="selectedNode.custom_games && selectedNode.custom_games.length > 0"
-          style="margin-bottom: 16px; border: 1px solid var(--panel-border); border-radius: 8px; padding: 12px; background: rgba(3, 7, 18, 0.55)"
+          class="detail-box"
+          style="margin-bottom: 16px"
         >
           <div style="font-weight: 600; margin-bottom: 8px; font-size: 13px">本节点额外启用的自定义模板（仅对当前节点生效）</div>
           <div v-for="cg in selectedNode.custom_games" :key="cg.id" style="font-size: 12px; color: var(--muted); padding: 6px 0; border-top: 1px solid var(--panel-border)">
@@ -1179,7 +1244,7 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
         </div>
 
         <!-- 针对该节点一键生成并复制 host-client 启动命令或 host-client.json 预设 -->
-        <div style="margin-bottom: 16px; border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 8px; padding: 12px; background: rgba(12, 74, 110, 0.22)">
+        <div class="client-builder-box">
           <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px">
             <strong style="font-size: 13px">连接此节点的客户端配置（命令行 / host-client.json 双击即用）</strong>
             <div style="display: flex; flex-wrap: wrap; gap: 6px">
@@ -1271,10 +1336,10 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
             </label>
           </div>
 
-          <div v-if="(clientMode === 'port_forward' && !clientForwardTarget.trim().toLowerCase().startsWith('udp:') && !selectedNode.allow_tcp) || (clientMode === 'game_custom' && (clientProto === 'tcp' || clientProto === 'both') && !selectedNode.allow_tcp)" style="font-size: 12px; color: #fcd34d; margin-bottom: 6px">
+          <div v-if="(clientMode === 'port_forward' && !clientForwardTarget.trim().toLowerCase().startsWith('udp:') && !selectedNode.allow_tcp) || (clientMode === 'game_custom' && (clientProto === 'tcp' || clientProto === 'both') && !selectedNode.allow_tcp)" class="warn-text" style="margin-bottom: 6px">
             注意：当前节点未开启 <span class="mono">--allow-tcp</span>，TCP 映射申请将被控制面拒绝（若仅穿透 UDP 请加 <span class="mono">udp:</span> 前缀）。
           </div>
-          <div v-if="clientMode === 'socks5_gateway' && !selectedNode.allow_egress" style="font-size: 12px; color: #fcd34d; margin-bottom: 6px">
+          <div v-if="clientMode === 'socks5_gateway' && !selectedNode.allow_egress" class="warn-text" style="margin-bottom: 6px">
             注意：当前节点未开启 <span class="mono">--allow-egress</span>，SOCKS5 出口网关申请将被控制面拒绝。
           </div>
 
@@ -1428,7 +1493,7 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
         <h3 style="color: var(--danger); margin-bottom: 8px">
           确认释放节点 {{ confirmReleaseTarget.name }}（{{ confirmReleaseTarget.node_id }}）？
         </h3>
-        <p style="font-size: 13px; line-height: 1.7; color: #fecaca; background: rgba(248, 113, 113, 0.1); padding: 12px; border-radius: 8px; border: 1px solid rgba(248, 113, 113, 0.3)">
+        <p class="danger-box">
           <strong>危险操作提示：</strong><br />
           释放节点将会<strong>自动停用该中转服务器上的代理配置、停止节点程序运行并关闭开机自启</strong>；同时<strong>立刻将该节点下面挂着的全部房间（当前 {{ confirmReleaseTarget.active_tunnels }} 个）及所有已连接客户端全部踢掉断开</strong>。<br />
           如需修改限流或端口等参数，请在释放后重新修改服务端参数再启动注册。
@@ -1441,5 +1506,33 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
         </div>
       </div>
     </div>
+
+    <footer
+      style="
+        margin-top: 28px;
+        padding-top: 16px;
+        border-top: 1px solid var(--panel-border);
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        font-size: 12px;
+        color: var(--muted);
+      "
+    >
+      <span>DST-WG-Relay · 开源游戏联机穿透与公益中转系统</span>
+      <div style="display: flex; flex-wrap: wrap; gap: 14px">
+        <a :href="GITHUB_REPO_URL" target="_blank" rel="noopener noreferrer" style="color: var(--accent); text-decoration: none">
+          GitHub 仓库
+        </a>
+        <a :href="`${GITHUB_REPO_URL}/releases/latest`" target="_blank" rel="noopener noreferrer" style="color: var(--accent); text-decoration: none">
+          下载安装包 (Releases)
+        </a>
+        <a :href="`${GITHUB_REPO_URL}/blob/main/docs/DEPLOYMENT.md`" target="_blank" rel="noopener noreferrer" style="color: var(--accent); text-decoration: none">
+          从零安装指南
+        </a>
+      </div>
+    </footer>
   </main>
 </template>

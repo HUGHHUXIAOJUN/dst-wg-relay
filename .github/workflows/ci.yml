@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  go-test-and-build:
+  go-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -21,47 +21,7 @@ jobs:
       - name: Test
         run: go test -v -race ./...
 
-      - name: Build Binaries
-        run: |
-          mkdir -p bin
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o bin/control-server-linux-amd64 ./cmd/control-server
-          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o bin/control-server-linux-arm64 ./cmd/control-server
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o bin/relay-agent-linux-amd64 ./cmd/relay-agent
-          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o bin/relay-agent-linux-arm64 ./cmd/relay-agent
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o bin/host-client-linux-amd64 ./cmd/host-client
-          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o bin/host-client-linux-arm64 ./cmd/host-client
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o bin/host-client-windows-amd64.exe ./cmd/host-client
-
-      - name: Bundle Official WinDivert 2.2.2 x64
-        run: |
-          set -euo pipefail
-          curl -fsSL -o /tmp/WinDivert-2.2.2-A.zip https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip
-          echo "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15  /tmp/WinDivert-2.2.2-A.zip" | sha256sum -c -
-          unzip -q -o /tmp/WinDivert-2.2.2-A.zip -d /tmp/windivert
-          cp /tmp/windivert/WinDivert-2.2.2-A/x64/WinDivert.dll bin/WinDivert.dll
-          cp /tmp/windivert/WinDivert-2.2.2-A/x64/WinDivert64.sys bin/WinDivert64.sys
-          mkdir -p dist/windows-amd64
-          cp bin/host-client-windows-amd64.exe bin/WinDivert.dll bin/WinDivert64.sys dist/windows-amd64/
-          cp /tmp/windivert/WinDivert-2.2.2-A/LICENSE dist/windows-amd64/WinDivert-LICENSE.txt
-          cp deploy/client-windows/host-client.example.json dist/windows-amd64/host-client.example.json
-
-      - name: Upload Binaries
-        uses: actions/upload-artifact@v7
-        with:
-          name: dst-wg-relay-binaries
-          path: bin/
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload Windows Client Bundle
-        uses: actions/upload-artifact@v7
-        with:
-          name: dst-wg-relay-windows-amd64
-          path: dist/windows-amd64/
-          if-no-files-found: error
-          retention-days: 14
-
-  web-portal:
+  web-portal-check:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -79,15 +39,7 @@ jobs:
           cache: 'pnpm'
           cache-dependency-path: web/portal/pnpm-lock.yaml
 
-      - name: Install and Build
+      - name: Install and Build Check
         run: |
           pnpm install
           pnpm build
-
-      - name: Upload Web Portal Dist
-        uses: actions/upload-artifact@v7
-        with:
-          name: web-portal-dist
-          path: web/portal/dist/
-          if-no-files-found: error
-          retention-days: 14

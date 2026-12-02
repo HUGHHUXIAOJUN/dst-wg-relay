@@ -1,0 +1,20 @@
+{
+  "id": "palworld",
+  "name": "幻兽帕鲁 (Palworld)",
+  "description": "支持免改本地端口（默认 8211/udp ↔ 公网映射端口双向改写 NAT），同时代理 Steam/Epic 认证外网流量。",
+  "process_names": [
+    "PalServer-Win64-Shipping-Cmd.exe",
+    "PalServer-Win64-Test-Cmd.exe",
+    "PalServer-Linux-Shipping"
+  ],
+  "default_shard_count": 1,
+  "max_shard_count": 2,
+  "default_ports": [8211],
+  "protocol": "udp",
+  "allowed_domain_suffixes": [
+    ".epicgames.com",
+    ".steampowered.com",
+    ".steamserver.net"
+  ],
+  "built_in": true
+}

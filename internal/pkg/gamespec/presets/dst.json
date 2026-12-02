@@ -1,0 +1,24 @@
+{
+  "id": "dst",
+  "name": "饥荒联机版 (Don't Starve Together)",
+  "description": "支持 Master + Caves 及多世界端口对齐、Klei 大厅上报与 Steam 认证。",
+  "process_names": [
+    "dontstarve_dedicated_server_nullrenderer.exe",
+    "dontstarve_dedicated_server_nullrenderer_x64.exe",
+    "dontstarve_dedicated_server_nullrenderer",
+    "dontstarve_dedicated_server_nullrenderer_x64"
+  ],
+  "default_shard_count": 2,
+  "max_shard_count": 8,
+  "require_port_align": true,
+  "protocol": "udp",
+  "allowed_domain_suffixes": [
+    ".klei.com",
+    ".kleientertainment.com",
+    ".steampowered.com",
+    ".steamserver.net",
+    ".steamstatic.com",
+    ".valve.net"
+  ],
+  "built_in": true
+}

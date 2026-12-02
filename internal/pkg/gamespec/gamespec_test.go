@@ -2,7 +2,62 @@ package gamespec
 
 import (
 	"testing"
+	"testing/fstest"
 )
+
+func TestBuiltInPresetsAutoLoadedAndImmutable(t *testing.T) {
+	reg := DefaultRegistry()
+	if len(reg) < 2 {
+		t.Fatalf("expected at least 2 built-in presets, got %d", len(reg))
+	}
+	dst := reg["dst"]
+	if !dst.BuiltIn || !dst.RequirePortAlign || dst.DefaultShardCount != 2 || dst.Protocol != "udp" || len(dst.ProcessNames) != 4 || len(dst.AllowedDomainSuffixes) != 6 {
+		t.Fatalf("unexpected dst preset: %+v", dst)
+	}
+	pal := reg["palworld"]
+	if !pal.BuiltIn || pal.RequirePortAlign || len(pal.DefaultPorts) != 1 || pal.DefaultPorts[0] != 8211 {
+		t.Fatalf("unexpected palworld preset: %+v", pal)
+	}
+
+	// Mutating caller's map/slices must not affect subsequent DefaultRegistry calls.
+	dst.ProcessNames[0] = "mutated.exe"
+	delete(reg, "dst")
+	fresh := DefaultRegistry()
+	if fresh["dst"].ProcessNames[0] == "mutated.exe" {
+		t.Fatalf("DefaultRegistry shared mutable slice with caller!")
+	}
+}
+
+func TestLoadPresetsFSAutoDiscoveryAndErrors(t *testing.T) {
+	fsys := fstest.MapFS{
+		"presets/mc.json": {
+			Data: []byte(`{"name":"Minecraft","default_ports":[25565],"protocol":"tcp","process_names":["java.exe"]}`),
+		},
+		"presets/notes.txt": {Data: []byte("ignored non-json")},
+	}
+	reg, err := loadPresetsFS(fsys, "presets")
+	if err != nil {
+		t.Fatalf("loadPresetsFS: %v", err)
+	}
+	if len(reg) != 1 || reg["mc"].ID != "mc" || !reg["mc"].BuiltIn || reg["mc"].DefaultPorts[0] != 25565 {
+		t.Fatalf("unexpected custom fs registry: %+v", reg)
+	}
+
+	dupFS := fstest.MapFS{
+		"presets/a.json": {Data: []byte(`{"id":"same"}`)},
+		"presets/b.json": {Data: []byte(`{"id":"same"}`)},
+	}
+	if _, err := loadPresetsFS(dupFS, "presets"); err == nil {
+		t.Fatal("expected duplicate id error")
+	}
+
+	typoFS := fstest.MapFS{
+		"presets/bad.json": {Data: []byte(`{"id":"bad","unknown_key":1}`)},
+	}
+	if _, err := loadPresetsFS(typoFS, "presets"); err == nil {
+		t.Fatal("expected unknown field error")
+	}
+}
 
 func TestMergeWithBuiltinsPreservesDefaultsAndIsolatesCustom(t *testing.T) {
 	bundle, err := ParseTemplateBundle([]byte(`{

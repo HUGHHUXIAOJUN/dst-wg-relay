@@ -4,12 +4,20 @@ package gamespec
 
 import (
 	"bytes"
+	"embed"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"net/netip"
+	"path"
 	"sort"
 	"strings"
 )
+
+//go:embed presets/*.json
+var builtInPresetFS embed.FS
+
+var builtInRegistry = mustLoadBuiltInPresets()
 
 // Spec describes process matching, port requirements, and allowed outbound domains/IPs for a game or service.
 type Spec struct {
@@ -33,54 +41,72 @@ type CustomTemplateBundle struct {
 	Games []Spec `json:"games"`
 }
 
-// DefaultRegistry returns a fresh copy of the built-in supported game templates.
+// DefaultRegistry returns a fresh copy of all built-in game templates auto-loaded
+// from embedded presets/*.json files once at package startup.
 func DefaultRegistry() map[string]Spec {
-	return map[string]Spec{
-		"dst": {
-			ID:          "dst",
-			Name:        "饥荒联机版 (Don't Starve Together)",
-			Description: "支持 Master + Caves 及多世界端口对齐、Klei 大厅上报与 Steam 认证。",
-			ProcessNames: []string{
-				"dontstarve_dedicated_server_nullrenderer.exe",
-				"dontstarve_dedicated_server_nullrenderer_x64.exe",
-				"dontstarve_dedicated_server_nullrenderer",
-				"dontstarve_dedicated_server_nullrenderer_x64",
-			},
-			DefaultShardCount: 2,
-			MaxShardCount:     8,
-			RequirePortAlign:  true,
-			Protocol:          "udp",
-			AllowedDomainSuffixes: []string{
-				".klei.com",
-				".kleientertainment.com",
-				".steampowered.com",
-				".steamserver.net",
-				".steamstatic.com",
-				".valve.net",
-			},
-			BuiltIn: true,
-		},
-		"palworld": {
-			ID:          "palworld",
-			Name:        "幻兽帕鲁 (Palworld)",
-			Description: "支持免改本地端口（默认 8211/udp ↔ 公网映射端口双向改写 NAT），同时代理 Steam/Epic 认证外网流量。",
-			ProcessNames: []string{
-				"PalServer-Win64-Shipping-Cmd.exe",
-				"PalServer-Win64-Test-Cmd.exe",
-				"PalServer-Linux-Shipping",
-			},
-			DefaultShardCount: 1,
-			MaxShardCount:     2,
-			DefaultPorts:      []uint16{8211},
-			Protocol:          "udp",
-			AllowedDomainSuffixes: []string{
-				".epicgames.com",
-				".steampowered.com",
-				".steamserver.net",
-			},
-			BuiltIn: true,
-		},
+	out := make(map[string]Spec, len(builtInRegistry))
+	for id, spec := range builtInRegistry {
+		out[id] = CloneSpec(spec)
 	}
+	return out
+}
+
+func mustLoadBuiltInPresets() map[string]Spec {
+	reg, err := loadPresetsFS(builtInPresetFS, "presets")
+	if err != nil {
+		panic(fmt.Sprintf("load built-in game presets: %v", err))
+	}
+	return reg
+}
+
+func loadPresetsFS(fsys fs.FS, dir string) (map[string]Spec, error) {
+	entries, err := fs.ReadDir(fsys, dir)
+	if err != nil {
+		return nil, err
+	}
+	reg := make(map[string]Spec, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
+			continue
+		}
+		filePath := path.Join(dir, entry.Name())
+		raw, err := fs.ReadFile(fsys, filePath)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", filePath, err)
+		}
+		raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+
+		var rawSpec Spec
+		if err := dec.Decode(&rawSpec); err != nil {
+			return nil, fmt.Errorf("decode %s: %w", filePath, err)
+		}
+		if dec.More() {
+			return nil, fmt.Errorf("decode %s: trailing JSON tokens", filePath)
+		}
+
+		id := strings.TrimSpace(rawSpec.ID)
+		if id == "" {
+			id = strings.TrimSuffix(entry.Name(), path.Ext(entry.Name()))
+		}
+		if _, dup := reg[id]; dup {
+			return nil, fmt.Errorf("duplicate built-in game id %q in %s", id, filePath)
+		}
+
+		spec := normalizeCustomSpec(rawSpec, id)
+		normCIDRs, cidrWarnings := NormalizeCIDRs(spec.AllowedCIDRs)
+		if len(cidrWarnings) > 0 {
+			return nil, fmt.Errorf("invalid allowed_cidrs in %s: %s", filePath, strings.Join(cidrWarnings, "; "))
+		}
+		spec.AllowedCIDRs = normCIDRs
+		spec.BuiltIn = true
+		reg[id] = spec
+	}
+	if len(reg) == 0 {
+		return nil, fmt.Errorf("no preset json files found in %s", dir)
+	}
+	return reg, nil
 }
 
 // ParseTemplateBundle decodes either {"note": "...", "games": [...]} or a bare [...] JSON array.

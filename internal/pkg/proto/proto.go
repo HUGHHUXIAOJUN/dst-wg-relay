@@ -18,6 +18,10 @@ type TunnelStatus string
 const (
 	TunnelStatusActive   TunnelStatus = "active"
 	TunnelStatusReleased TunnelStatus = "released"
+
+	TunnelModeGameProcess   = "game_process"
+	TunnelModePortForward   = "port_forward"
+	TunnelModeSocks5Gateway = "socks5_gateway"
 )
 
 // Node runtime states reported to the web portal and used for tunnel scheduling.
@@ -77,6 +81,7 @@ type NodeReachability struct {
 	Summary       string    `json:"summary,omitempty"`         // Short Chinese human-readable summary
 	TCPProbeOK    *bool     `json:"tcp_probe_ok,omitempty"`    // Control -> node probe_url HTTP check
 	UDPPortOK     *bool     `json:"udp_port_ok,omitempty"`     // Control -> node udp_probe_port echo check
+	TCPPortOK     *bool     `json:"tcp_port_ok,omitempty"`     // Control -> node port_end TCP echo check when allow_tcp is true
 	WGHandshakeOK *bool     `json:"wg_handshake_ok,omitempty"` // True once WG handshake seen; false if tunnels stall
 	CheckedAt     time.Time `json:"checked_at,omitempty"`
 }
@@ -94,6 +99,10 @@ func (r *NodeReachability) Clone() *NodeReachability {
 	if r.UDPPortOK != nil {
 		v := *r.UDPPortOK
 		cp.UDPPortOK = &v
+	}
+	if r.TCPPortOK != nil {
+		v := *r.TCPPortOK
+		cp.TCPPortOK = &v
 	}
 	if r.WGHandshakeOK != nil {
 		v := *r.WGHandshakeOK
@@ -116,6 +125,8 @@ type NodeRegisterRequest struct {
 	PortRangeEnd             uint16          `json:"port_range_end"`
 	MaxTunnels               int             `json:"max_tunnels"`
 	RateLimitMbps            int             `json:"rate_limit_mbps,omitempty"`
+	AllowTCP                 bool            `json:"allow_tcp,omitempty"`
+	AllowEgress              bool            `json:"allow_egress,omitempty"`
 	IsPrivate                bool            `json:"is_private,omitempty"`
 	NodeToken                string          `json:"node_token,omitempty"`
 	IdleTimeoutSec           int             `json:"idle_timeout_sec,omitempty"` // 0 means never disconnect idle rooms
@@ -184,6 +195,8 @@ type NodeRecord struct {
 	PortRangeEnd             uint16            `json:"port_range_end"`
 	MaxTunnels               int               `json:"max_tunnels"`
 	RateLimitMbps            int               `json:"rate_limit_mbps,omitempty"`
+	AllowTCP                 bool              `json:"allow_tcp,omitempty"`
+	AllowEgress              bool              `json:"allow_egress,omitempty"`
 	IsPrivate                bool              `json:"is_private,omitempty"`
 	OwnerUsername            string            `json:"owner_username,omitempty"`
 	NodeToken                string            `json:"node_token,omitempty"`
@@ -241,6 +254,8 @@ type NodePublicView struct {
 	PortRangeEnd             uint16            `json:"port_range_end"`
 	MaxTunnels               int               `json:"max_tunnels"`
 	RateLimitMbps            int               `json:"rate_limit_mbps,omitempty"`
+	AllowTCP                 bool              `json:"allow_tcp,omitempty"`
+	AllowEgress              bool              `json:"allow_egress,omitempty"`
 	IsPrivate                bool              `json:"is_private,omitempty"`
 	OwnerUsername            string            `json:"owner_username,omitempty"`
 	CanManage                bool              `json:"can_manage,omitempty"`
@@ -289,6 +304,7 @@ type TunnelLease struct {
 	UserID          string       `json:"user_id"`
 	NodeID          string       `json:"node_id"`
 	GameID          string       `json:"game_id"`
+	Mode            string       `json:"mode,omitempty"`
 	SessionKey      string       `json:"session_key,omitempty"`
 	SourceIP        string       `json:"source_ip,omitempty"`
 	ControlToken    string       `json:"control_token,omitempty"`
@@ -297,6 +313,7 @@ type TunnelLease struct {
 	ServerWGIP      string       `json:"server_wg_ip"`
 	TunnelCIDR      string       `json:"tunnel_cidr"`
 	Ports           []uint16     `json:"ports"`
+	PortProtocols   []string     `json:"port_protocols,omitempty"`
 	NodePublicIP    string       `json:"node_public_ip"`
 	NodeWGPort      uint16       `json:"node_wg_port"`
 	NodePublicKey   string       `json:"node_public_key"`
@@ -321,8 +338,11 @@ type AllocateTunnelRequest struct {
 	UserID          string   `json:"user_id"`
 	NodeID          string   `json:"node_id"`
 	GameID          string   `json:"game_id"`
+	Mode            string   `json:"mode,omitempty"`
 	SessionKey      string   `json:"session_key,omitempty"`
 	ShardCount      int      `json:"shard_count"`
+	Protocols       []string `json:"protocols,omitempty"`
+	PreferredPorts  []uint16 `json:"preferred_ports,omitempty"`
 	ClientPublicKey string   `json:"client_public_key"`
 	ExcludePorts    []uint16 `json:"exclude_ports,omitempty"`
 }

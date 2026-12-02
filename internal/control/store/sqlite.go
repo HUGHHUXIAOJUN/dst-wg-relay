@@ -65,6 +65,10 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("init sqlite schema: %w", err)
 	}
+	if err := ensureSQLiteColumns(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 
 	st, err := loadStateFromSQLite(db)
 	if err != nil {
@@ -197,7 +201,7 @@ func loadStateFromSQLite(db *sql.DB) (State, error) {
 func loadNodesSQL(db *sql.DB, dst map[string]proto.NodeRecord) error {
 	rows, err := db.Query(`SELECT
 		node_id, instance_id, name, region, public_ip, wg_port, wg_public_key, tunnel_cidr,
-		port_range_start, port_range_end, max_tunnels, rate_limit_mbps, is_private,
+		port_range_start, port_range_end, max_tunnels, rate_limit_mbps, allow_tcp, allow_egress, is_private,
 		owner_username, node_token, probe_url, udp_probe_port, reachability_json,
 		active_tunnels, online, status, idle_timeout_sec, client_offline_ttl_sec,
 		traffic_mode, monthly_traffic_limit_bytes, traffic_stats_json, traffic_exceeded,
@@ -211,11 +215,11 @@ func loadNodesSQL(db *sql.DB, dst map[string]proto.NodeRecord) error {
 
 	for rows.Next() {
 		var n proto.NodeRecord
-		var wgPort, portStart, portEnd, udpPort, isPriv, online, trExceeded, trResetPending, customEnabled int
+		var wgPort, portStart, portEnd, udpPort, allowTCP, allowEgress, isPriv, online, trExceeded, trResetPending, customEnabled int
 		var reachJSON, trJSON, trReqAt, customGamesJSON, lastSeenStr string
 		if err := rows.Scan(
 			&n.NodeID, &n.InstanceID, &n.Name, &n.Region, &n.PublicIP, &wgPort, &n.WGPublicKey, &n.TunnelCIDR,
-			&portStart, &portEnd, &n.MaxTunnels, &n.RateLimitMbps, &isPriv,
+			&portStart, &portEnd, &n.MaxTunnels, &n.RateLimitMbps, &allowTCP, &allowEgress, &isPriv,
 			&n.OwnerUsername, &n.NodeToken, &n.ProbeURL, &udpPort, &reachJSON,
 			&n.ActiveTunnels, &online, &n.Status, &n.IdleTimeoutSec, &n.ClientOfflineTTLSec,
 			&n.TrafficMode, &n.MonthlyTrafficLimitBytes, &trJSON, &trExceeded,
@@ -228,6 +232,8 @@ func loadNodesSQL(db *sql.DB, dst map[string]proto.NodeRecord) error {
 		n.PortRangeStart = uint16(portStart)
 		n.PortRangeEnd = uint16(portEnd)
 		n.UDPProbePort = uint16(udpPort)
+		n.AllowTCP = allowTCP != 0
+		n.AllowEgress = allowEgress != 0
 		n.IsPrivate = isPriv != 0
 		n.Online = online != 0
 		n.TrafficExceeded = trExceeded != 0
@@ -265,8 +271,8 @@ func loadNodesSQL(db *sql.DB, dst map[string]proto.NodeRecord) error {
 
 func loadTunnelsSQL(db *sql.DB, dst map[string]proto.TunnelLease) error {
 	rows, err := db.Query(`SELECT
-		id, user_id, node_id, game_id, session_key, source_ip, control_token,
-		client_public_key, client_wg_ip, server_wg_ip, tunnel_cidr, ports_json,
+		id, user_id, node_id, game_id, mode, session_key, source_ip, control_token,
+		client_public_key, client_wg_ip, server_wg_ip, tunnel_cidr, ports_json, port_protocols_json,
 		node_public_ip, node_wg_port, node_public_key, dns_server, status,
 		relay_to_host_ms, latency_updated_at, created_at, expires_at, last_heartbeat_at
 	FROM tunnels`)
@@ -277,12 +283,12 @@ func loadTunnelsSQL(db *sql.DB, dst map[string]proto.TunnelLease) error {
 
 	for rows.Next() {
 		var tun proto.TunnelLease
-		var portsJSON, statusStr, latUpdStr, createdStr, expiresStr, hbStr string
+		var portsJSON, portProtosJSON, statusStr, latUpdStr, createdStr, expiresStr, hbStr string
 		var wgPort int
 		var relayMS sql.NullInt64
 		if err := rows.Scan(
-			&tun.ID, &tun.UserID, &tun.NodeID, &tun.GameID, &tun.SessionKey, &tun.SourceIP, &tun.ControlToken,
-			&tun.ClientPublicKey, &tun.ClientWGIP, &tun.ServerWGIP, &tun.TunnelCIDR, &portsJSON,
+			&tun.ID, &tun.UserID, &tun.NodeID, &tun.GameID, &tun.Mode, &tun.SessionKey, &tun.SourceIP, &tun.ControlToken,
+			&tun.ClientPublicKey, &tun.ClientWGIP, &tun.ServerWGIP, &tun.TunnelCIDR, &portsJSON, &portProtosJSON,
 			&tun.NodePublicIP, &wgPort, &tun.NodePublicKey, &tun.DNSServer, &statusStr,
 			&relayMS, &latUpdStr, &createdStr, &expiresStr, &hbStr,
 		); err != nil {
@@ -292,6 +298,9 @@ func loadTunnelsSQL(db *sql.DB, dst map[string]proto.TunnelLease) error {
 		tun.Status = proto.TunnelStatus(statusStr)
 		if portsJSON != "" {
 			_ = json.Unmarshal([]byte(portsJSON), &tun.Ports)
+		}
+		if portProtosJSON != "" {
+			_ = json.Unmarshal([]byte(portProtosJSON), &tun.PortProtocols)
 		}
 		if relayMS.Valid {
 			v := int(relayMS.Int64)
@@ -479,13 +488,13 @@ func upsertNodeSQL(tx *sql.Tx, n proto.NodeRecord) error {
 	}
 	_, err := tx.Exec(`INSERT INTO nodes (
 		node_id, instance_id, name, region, public_ip, wg_port, wg_public_key, tunnel_cidr,
-		port_range_start, port_range_end, max_tunnels, rate_limit_mbps, is_private,
+		port_range_start, port_range_end, max_tunnels, rate_limit_mbps, allow_tcp, allow_egress, is_private,
 		owner_username, node_token, probe_url, udp_probe_port, reachability_json,
 		active_tunnels, online, status, idle_timeout_sec, client_offline_ttl_sec,
 		traffic_mode, monthly_traffic_limit_bytes, traffic_stats_json, traffic_exceeded,
 		traffic_reset_seq, traffic_reset_pending, traffic_reset_requested_at,
 		custom_templates_enabled, custom_templates_note, custom_games_json, last_seen_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(node_id) DO UPDATE SET
 		instance_id=excluded.instance_id,
 		name=excluded.name,
@@ -498,6 +507,8 @@ func upsertNodeSQL(tx *sql.Tx, n proto.NodeRecord) error {
 		port_range_end=excluded.port_range_end,
 		max_tunnels=excluded.max_tunnels,
 		rate_limit_mbps=excluded.rate_limit_mbps,
+		allow_tcp=excluded.allow_tcp,
+		allow_egress=excluded.allow_egress,
 		is_private=excluded.is_private,
 		owner_username=excluded.owner_username,
 		node_token=excluded.node_token,
@@ -521,7 +532,7 @@ func upsertNodeSQL(tx *sql.Tx, n proto.NodeRecord) error {
 		custom_games_json=excluded.custom_games_json,
 		last_seen_at=excluded.last_seen_at`,
 		n.NodeID, n.InstanceID, n.Name, n.Region, n.PublicIP, int(n.WGPort), n.WGPublicKey, n.TunnelCIDR,
-		int(n.PortRangeStart), int(n.PortRangeEnd), n.MaxTunnels, n.RateLimitMbps, boolToInt(n.IsPrivate),
+		int(n.PortRangeStart), int(n.PortRangeEnd), n.MaxTunnels, n.RateLimitMbps, boolToInt(n.AllowTCP), boolToInt(n.AllowEgress), boolToInt(n.IsPrivate),
 		n.OwnerUsername, n.NodeToken, n.ProbeURL, int(n.UDPProbePort), reachJSON,
 		n.ActiveTunnels, boolToInt(n.Online), n.Status, n.IdleTimeoutSec, n.ClientOfflineTTLSec,
 		n.TrafficMode, n.MonthlyTrafficLimitBytes, trJSON, boolToInt(n.TrafficExceeded),
@@ -536,6 +547,7 @@ func upsertTunnelSQL(tx *sql.Tx, tun proto.TunnelLease) error {
 	if err != nil {
 		return err
 	}
+	portProtosJSON := marshalOptionalJSON(tun.PortProtocols)
 	var relayMS sql.NullInt64
 	if tun.RelayToHostMS != nil {
 		relayMS = sql.NullInt64{Int64: int64(*tun.RelayToHostMS), Valid: true}
@@ -545,15 +557,16 @@ func upsertTunnelSQL(tx *sql.Tx, tun proto.TunnelLease) error {
 		latUpdStr = formatTimeRFC3339(*tun.LatencyUpdatedAt)
 	}
 	_, err = tx.Exec(`INSERT INTO tunnels (
-		id, user_id, node_id, game_id, session_key, source_ip, control_token,
-		client_public_key, client_wg_ip, server_wg_ip, tunnel_cidr, ports_json,
+		id, user_id, node_id, game_id, mode, session_key, source_ip, control_token,
+		client_public_key, client_wg_ip, server_wg_ip, tunnel_cidr, ports_json, port_protocols_json,
 		node_public_ip, node_wg_port, node_public_key, dns_server, status,
 		relay_to_host_ms, latency_updated_at, created_at, expires_at, last_heartbeat_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(id) DO UPDATE SET
 		user_id=excluded.user_id,
 		node_id=excluded.node_id,
 		game_id=excluded.game_id,
+		mode=excluded.mode,
 		session_key=excluded.session_key,
 		source_ip=excluded.source_ip,
 		control_token=excluded.control_token,
@@ -562,6 +575,7 @@ func upsertTunnelSQL(tx *sql.Tx, tun proto.TunnelLease) error {
 		server_wg_ip=excluded.server_wg_ip,
 		tunnel_cidr=excluded.tunnel_cidr,
 		ports_json=excluded.ports_json,
+		port_protocols_json=excluded.port_protocols_json,
 		node_public_ip=excluded.node_public_ip,
 		node_wg_port=excluded.node_wg_port,
 		node_public_key=excluded.node_public_key,
@@ -572,12 +586,48 @@ func upsertTunnelSQL(tx *sql.Tx, tun proto.TunnelLease) error {
 		created_at=excluded.created_at,
 		expires_at=excluded.expires_at,
 		last_heartbeat_at=excluded.last_heartbeat_at`,
-		tun.ID, tun.UserID, tun.NodeID, tun.GameID, tun.SessionKey, tun.SourceIP, tun.ControlToken,
-		tun.ClientPublicKey, tun.ClientWGIP, tun.ServerWGIP, tun.TunnelCIDR, string(portsJSON),
+		tun.ID, tun.UserID, tun.NodeID, tun.GameID, tun.Mode, tun.SessionKey, tun.SourceIP, tun.ControlToken,
+		tun.ClientPublicKey, tun.ClientWGIP, tun.ServerWGIP, tun.TunnelCIDR, string(portsJSON), portProtosJSON,
 		tun.NodePublicIP, int(tun.NodeWGPort), tun.NodePublicKey, tun.DNSServer, string(tun.Status),
 		relayMS, latUpdStr, formatTimeRFC3339(tun.CreatedAt), formatTimeRFC3339(tun.ExpiresAt), formatTimeRFC3339(tun.LastHeartbeatAt),
 	)
 	return err
+}
+
+func ensureSQLiteColumns(db *sql.DB) error {
+	migrations := []struct {
+		table string
+		col   string
+		ddl   string
+	}{
+		{"nodes", "allow_tcp", "ALTER TABLE nodes ADD COLUMN allow_tcp INTEGER NOT NULL DEFAULT 0;"},
+		{"nodes", "allow_egress", "ALTER TABLE nodes ADD COLUMN allow_egress INTEGER NOT NULL DEFAULT 0;"},
+		{"tunnels", "mode", "ALTER TABLE tunnels ADD COLUMN mode TEXT NOT NULL DEFAULT '';"},
+		{"tunnels", "port_protocols_json", "ALTER TABLE tunnels ADD COLUMN port_protocols_json TEXT NOT NULL DEFAULT '';"},
+	}
+	for _, m := range migrations {
+		rows, err := db.Query("PRAGMA table_info(" + m.table + ");")
+		if err != nil {
+			return fmt.Errorf("inspect sqlite columns for %s: %w", m.table, err)
+		}
+		found := false
+		for rows.Next() {
+			var cid int
+			var name, ctype string
+			var notNull, pk int
+			var dflt sql.NullString
+			if scanErr := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); scanErr == nil && name == m.col {
+				found = true
+			}
+		}
+		_ = rows.Close()
+		if !found {
+			if _, execErr := db.Exec(m.ddl); execErr != nil {
+				return fmt.Errorf("migrate sqlite column %s.%s: %w", m.table, m.col, execErr)
+			}
+		}
+	}
+	return nil
 }
 
 func syncRevokedSQL(tx *sql.Tx, prev, next map[string]string) error {

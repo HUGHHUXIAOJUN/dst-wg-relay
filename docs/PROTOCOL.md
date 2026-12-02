@@ -36,9 +36,12 @@
     "port_range_end": 21000,
     "max_tunnels": 100,
     "rate_limit_mbps": 10,
+    "allow_tcp": false,
+    "allow_egress": false,
     "is_private": false,
     "node_token": "ntk_...",
-    "probe_url": "https://hk1.example.com/ping"
+    "probe_url": "https://hk1.example.com/ping",
+    "udp_probe_port": 21000
   }
   ```
 * `POST /api/v1/nodes/{id}/heartbeat`（需认证）
@@ -51,12 +54,16 @@
 ### 2.3 隧道申请、续约与释放（Control Plane ↔ Host Client）
 * `POST /api/v1/tunnels/allocate`
   ```json
-  // Request
+  // Request (mode 省略默认 game_process；可选 preferred_ports 指定期望公网端口，严格受节点端口段与在用冲突校验；
+  // mode=port_forward 时可配合 protocols=["tcp","both"] 穿透本地 Web/服务)
   {
     "user_id": "player-alice",
     "node_id": "hk-free-01",
     "game_id": "dst",
+    "mode": "game_process",
     "shard_count": 2,
+    "protocols": ["udp", "udp"],
+    "preferred_ports": [],
     "client_public_key": "<base64-x25519-pub>"
   }
 
@@ -66,10 +73,12 @@
       "id": "tun_...",
       "node_id": "hk-free-01",
       "game_id": "dst",
+      "mode": "game_process",
       "client_wg_ip": "10.66.0.2",
       "server_wg_ip": "10.66.0.1",
       "tunnel_cidr": "10.66.0.0/16",
       "ports": [20000, 20001],
+      "port_protocols": ["udp", "udp"],
       "node_public_ip": "203.0.113.10",
       "node_wg_port": 51820,
       "node_public_key": "<base64-x25519-pub>",
@@ -79,6 +88,7 @@
     "heartbeat_interval_sec": 30
   }
   ```
+  > 注：1) 当 `protocols` 含 `tcp` 或 `both` 时，目标中转节点必须已通过 `--allow-tcp` 开启 `allow_tcp=true`；2) 请求未知自定义 `game_id` 时仅在目标节点配置了对应 `custom_games` 模板才会放行，否则返回 `400 bad_request`；3) 若传入 `preferred_ports`，控制面会校验其是否在节点 `port_range_start..port_range_end` 内且未被 `wg_port`/`udp_probe_port` 或其他租约占用（占用则返回 `409 port_conflict`）；4) 当 `mode=socks5_gateway` 时，要求目标节点 `allow_egress=true`（`--allow-egress`），分配隧道内网 IP 但不消耗节点公网 DNAT 端口（`ports=[]`）。
 * `POST /api/v1/tunnels/{id}/heartbeat`：续期 `expires_at`（可选携带 `{"client_rtt_ms": 30}` 补报客户端自测隧道 RTT）。
 * `DELETE /api/v1/tunnels/{id}`：开服者主动停止穿透，立即释放端口段与内网 IP。
 * `GET /api/v1/tunnels`：查询隧道列表（支持 `?node_id=`、`?user_id=`，含 `relay_to_host_ms` 房主段实测延迟）。

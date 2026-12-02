@@ -170,12 +170,65 @@ func StartUDPEcho(ctx context.Context, listenAddr string, logger *slog.Logger) (
 			if err != nil {
 				return
 			}
-			nonce, ok := strings.CutPrefix(string(buf[:n]), "DWRPROBE:")
-			if !ok || len(nonce) == 0 || len(nonce) > 64 {
+			nonce, ok := parseProbeNonce(buf[:n])
+			if !ok {
 				continue
 			}
 			_, _ = pc.WriteTo([]byte("DWRPONG:"+nonce), remoteAddr)
 		}
 	}()
 	return pc, port, nil
+}
+
+// StartTCPEcho binds a lightweight TCP responder on listenAddr answering
+// "DWRPROBE:<nonce>" payloads with "DWRPONG:<nonce>\n" for TCP security-group reachability checks.
+func StartTCPEcho(ctx context.Context, listenAddr string, logger *slog.Logger) (io.Closer, uint16, error) {
+	ln, err := net.Listen("tcp4", listenAddr)
+	if err != nil {
+		return nil, 0, err
+	}
+	var port uint16
+	if ta, ok := ln.Addr().(*net.TCPAddr); ok && ta.Port > 0 && ta.Port <= 65535 {
+		port = uint16(ta.Port)
+	}
+	if logger != nil {
+		logger.Info("relay tcp reachability probe listening", "addr", ln.Addr().String(), "port", port)
+	}
+
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+				buf := make([]byte, 256)
+				n, err := c.Read(buf)
+				if err != nil || n == 0 {
+					return
+				}
+				nonce, ok := parseProbeNonce(buf[:n])
+				if !ok {
+					return
+				}
+				_, _ = c.Write([]byte("DWRPONG:" + nonce + "\n"))
+			}(conn)
+		}
+	}()
+	return ln, port, nil
+}
+
+func parseProbeNonce(raw []byte) (string, bool) {
+	msg := strings.TrimRight(string(raw), "\r\n")
+	nonce, ok := strings.CutPrefix(msg, "DWRPROBE:")
+	if !ok || len(nonce) == 0 || len(nonce) > 64 {
+		return "", false
+	}
+	return nonce, true
 }

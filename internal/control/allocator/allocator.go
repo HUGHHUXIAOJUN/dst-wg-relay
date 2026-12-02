@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -32,6 +33,7 @@ var (
 	ErrTunnelNotFound      = errors.New("tunnel not found")
 	ErrQuotaExceeded       = errors.New("active tunnel quota exceeded")
 	ErrNodeCapacityFull    = errors.New("node tunnel or port capacity exhausted")
+	ErrPortConflict        = errors.New("requested public port is unavailable or occupied")
 	ErrUnsupportedGame     = errors.New("unsupported game_id")
 	ErrInvalidArgument     = errors.New("invalid argument")
 )
@@ -252,6 +254,8 @@ func (s *Service) RegisterNode(req proto.NodeRegisterRequest, creds NodeCreds, n
 			PortRangeEnd:             req.PortRangeEnd,
 			MaxTunnels:               req.MaxTunnels,
 			RateLimitMbps:            req.RateLimitMbps,
+			AllowTCP:                 req.AllowTCP,
+			AllowEgress:              req.AllowEgress,
 			IsPrivate:                req.IsPrivate,
 			OwnerUsername:            ownerUsername,
 			NodeToken:                nodeTok,
@@ -415,16 +419,9 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 		}
 
 		nodeRegistry, _, _ := gamespec.MergeWithBuiltins(node.CustomGames)
-		spec, ok := nodeRegistry[req.GameID]
-		if !ok {
-			return ErrUnsupportedGame
-		}
-		shards := req.ShardCount
-		if shards <= 0 {
-			shards = spec.DefaultShardCount
-		}
-		if shards > spec.MaxShardCount {
-			return fmt.Errorf("%w: shard_count exceeds max %d for %s", ErrInvalidArgument, spec.MaxShardCount, spec.ID)
+		mode, spec, shards, portProtocols, err := resolveTunnelSpecLocked(req, node, nodeRegistry)
+		if err != nil {
+			return err
 		}
 		sessionKey := req.SessionKey
 		if sessionKey == "" {
@@ -439,7 +436,10 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 				continue
 			}
 			if existing.ClientPublicKey == req.ClientPublicKey && existing.SessionKey == sessionKey {
-				if len(existing.Ports) == shards && !portsOverlap(existing.Ports, req.ExcludePorts) {
+				preferredMatch := len(req.PreferredPorts) == 0 || slices.Equal(existing.Ports, req.PreferredPorts)
+				if len(existing.Ports) == shards && preferredMatch && !portsOverlap(existing.Ports, req.ExcludePorts) &&
+					effectiveTunnelMode(existing.Mode) == mode &&
+					slices.Equal(effectiveTunnelProtocols(existing), portProtocols) {
 					existing.LastHeartbeatAt = nowUTC
 					existing.ExpiresAt = nowUTC.Add(s.cfg.LeaseTTL)
 					if clientIP != "" {
@@ -498,13 +498,23 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 		if err != nil {
 			return err
 		}
-		portExcludes := req.ExcludePorts
+		portExcludes := append([]uint16(nil), req.ExcludePorts...)
 		if node.UDPProbePort > 0 {
-			portExcludes = append(append([]uint16(nil), req.ExcludePorts...), node.UDPProbePort)
+			portExcludes = append(portExcludes, node.UDPProbePort)
 		}
-		ports, err := allocateContiguousPorts(node.PortRangeStart, node.PortRangeEnd, shards, st.Tunnels, node.NodeID, portExcludes)
-		if err != nil {
-			return err
+		if node.WGPort > 0 {
+			portExcludes = append(portExcludes, node.WGPort)
+		}
+		var ports []uint16
+		if shards > 0 {
+			if len(req.PreferredPorts) > 0 {
+				ports, err = allocatePreferredPorts(req.PreferredPorts, node, st.Tunnels, req.ExcludePorts)
+			} else {
+				ports, err = allocateContiguousPorts(node.PortRangeStart, node.PortRangeEnd, shards, st.Tunnels, node.NodeID, portExcludes)
+			}
+			if err != nil {
+				return err
+			}
 		}
 
 		tunID, err := newPrefixedID("tun_")
@@ -520,6 +530,7 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 			UserID:          req.UserID,
 			NodeID:          node.NodeID,
 			GameID:          spec.ID,
+			Mode:            mode,
 			SessionKey:      sessionKey,
 			SourceIP:        clientIP,
 			ControlToken:    ctrlTok,
@@ -528,6 +539,7 @@ func (s *Service) AllocateTunnel(req proto.AllocateTunnelRequest, actor auth.Act
 			ServerWGIP:      serverIP.String(),
 			TunnelCIDR:      node.TunnelCIDR,
 			Ports:           ports,
+			PortProtocols:   portProtocols,
 			NodePublicIP:    node.PublicIP,
 			NodeWGPort:      node.WGPort,
 			NodePublicKey:   node.WGPublicKey,
@@ -645,7 +657,7 @@ func (s *Service) ReleaseTunnelWithNodeTokenAt(tunnelID string, creds NodeCreds,
 }
 
 // UpdateNodeReachability stores external TCP/UDP port probe results measured by Control Plane.
-func (s *Service) UpdateNodeReachability(nodeID, expectedInstanceID string, tcpOK, udpOK *bool, checkedAt time.Time) error {
+func (s *Service) UpdateNodeReachability(nodeID, expectedInstanceID string, tcpOK, udpOK, tcpPortOK *bool, checkedAt time.Time) error {
 	return s.store.Update(func(st *store.State) error {
 		rec, ok := st.Nodes[nodeID]
 		if !ok {
@@ -667,6 +679,10 @@ func (s *Service) UpdateNodeReachability(nodeID, expectedInstanceID string, tcpO
 		if udpOK != nil {
 			v := *udpOK
 			next.UDPPortOK = &v
+		}
+		if tcpPortOK != nil {
+			v := *tcpPortOK
+			next.TCPPortOK = &v
 		}
 		if !checkedAt.IsZero() {
 			next.CheckedAt = checkedAt.UTC()
@@ -949,6 +965,8 @@ func (s *Service) ListNodes(actor auth.Actor, scope string, now time.Time) []pro
 			PortRangeEnd:             cloned.PortRangeEnd,
 			MaxTunnels:               cloned.MaxTunnels,
 			RateLimitMbps:            cloned.RateLimitMbps,
+			AllowTCP:                 cloned.AllowTCP,
+			AllowEgress:              cloned.AllowEgress,
 			IsPrivate:                cloned.IsPrivate,
 			OwnerUsername:            cloned.OwnerUsername,
 			CanManage:                canManage,
@@ -1231,7 +1249,10 @@ func computeNodeReachability(r *proto.NodeReachability) *proto.NodeReachability 
 		warns = append(warns, "WG端口握手超时(检查51820/udp安全组)")
 	}
 	if out.UDPPortOK != nil && !*out.UDPPortOK {
-		warns = append(warns, "UDP端口池不可达(检查游戏端口段安全组)")
+		warns = append(warns, "UDP端口池不可达(检查游戏/转发端口安全组)")
+	}
+	if out.TCPPortOK != nil && !*out.TCPPortOK {
+		warns = append(warns, "TCP端口池不可达(检查转发端口段安全组)")
 	}
 	if out.TCPProbeOK != nil && !*out.TCPProbeOK {
 		warns = append(warns, "TCP测速端口不可达(检查probe端口)")
@@ -1243,6 +1264,7 @@ func computeNodeReachability(r *proto.NodeReachability) *proto.NodeReachability 
 	}
 
 	udpOK := out.UDPPortOK != nil && *out.UDPPortOK
+	tcpPortOK := out.TCPPortOK != nil && *out.TCPPortOK
 	tcpOK := out.TCPProbeOK != nil && *out.TCPProbeOK
 	wgOK := out.WGHandshakeOK != nil && *out.WGHandshakeOK
 
@@ -1250,12 +1272,18 @@ func computeNodeReachability(r *proto.NodeReachability) *proto.NodeReachability 
 	case wgOK:
 		out.Status = "ok"
 		out.Summary = "安全组放行正常"
+	case udpOK && tcpPortOK:
+		out.Status = "ok"
+		out.Summary = "UDP+TCP转发端口池可达 (WG待首房验证)"
 	case udpOK && tcpOK:
 		out.Status = "ok"
 		out.Summary = "TCP/UDP入口可达 (WG待首房验证)"
 	case udpOK:
 		out.Status = "ok"
 		out.Summary = "UDP入口可达 (WG待首房验证)"
+	case tcpPortOK:
+		out.Status = "ok"
+		out.Summary = "TCP转发端口池可达 (WG待首房验证)"
 	case tcpOK:
 		out.Status = "ok"
 		out.Summary = "测速TCP端口可达"
@@ -1264,4 +1292,210 @@ func computeNodeReachability(r *proto.NodeReachability) *proto.NodeReachability 
 		out.Summary = "待端口可达性检测"
 	}
 	return out
+}
+
+func effectiveTunnelMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", proto.TunnelModeGameProcess:
+		return proto.TunnelModeGameProcess
+	case proto.TunnelModePortForward:
+		return proto.TunnelModePortForward
+	case proto.TunnelModeSocks5Gateway, "socks5", "egress", "full_egress":
+		return proto.TunnelModeSocks5Gateway
+	default:
+		return strings.ToLower(strings.TrimSpace(mode))
+	}
+}
+
+func effectiveTunnelProtocols(lease proto.TunnelLease) []string {
+	if len(lease.PortProtocols) == len(lease.Ports) && len(lease.Ports) > 0 {
+		return lease.PortProtocols
+	}
+	out := make([]string, len(lease.Ports))
+	for i := range out {
+		out[i] = "udp"
+	}
+	return out
+}
+
+func normalizePortProtocol(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "udp":
+		return "udp", nil
+	case "tcp":
+		return "tcp", nil
+	case "both", "tcp+udp", "udp+tcp":
+		return "both", nil
+	default:
+		return "", fmt.Errorf("%w: unsupported protocol %q (want tcp|udp|both)", ErrInvalidArgument, raw)
+	}
+}
+
+func resolveTunnelSpecLocked(req proto.AllocateTunnelRequest, node proto.NodeRecord, nodeRegistry map[string]gamespec.Spec) (string, gamespec.Spec, int, []string, error) {
+	mode := effectiveTunnelMode(req.Mode)
+	var spec gamespec.Spec
+	shards := req.ShardCount
+
+	switch mode {
+	case proto.TunnelModeGameProcess:
+		found, ok := nodeRegistry[req.GameID]
+		if !ok {
+			return "", gamespec.Spec{}, 0, nil, fmt.Errorf("%w: relay node %s has not configured/enabled game %q", ErrUnsupportedGame, node.NodeID, req.GameID)
+		}
+		spec = found
+		if shards <= 0 {
+			if len(req.PreferredPorts) > 0 {
+				shards = len(req.PreferredPorts)
+			} else {
+				shards = spec.DefaultShardCount
+			}
+		}
+		if shards > spec.MaxShardCount {
+			return "", gamespec.Spec{}, 0, nil, fmt.Errorf("%w: shard_count exceeds max %d for %s", ErrInvalidArgument, spec.MaxShardCount, spec.ID)
+		}
+	case proto.TunnelModePortForward:
+		gameID := strings.TrimSpace(req.GameID)
+		if found, ok := nodeRegistry[gameID]; ok {
+			spec = found
+		} else {
+			if gameID == "" || strings.EqualFold(gameID, "port-forward") || strings.EqualFold(gameID, proto.TunnelModePortForward) {
+				gameID = "port-forward"
+			}
+			spec = gamespec.Spec{
+				ID:                gameID,
+				Name:              "通用端口转发 (TCP/UDP)",
+				Description:       "将公网映射端口通过 WireGuard 用户态协议栈转发至本地指定服务。",
+				DefaultShardCount: 1,
+				MaxShardCount:     8,
+				Protocol:          "udp",
+				BuiltIn:           true,
+			}
+		}
+		if shards <= 0 {
+			switch {
+			case len(req.PreferredPorts) > 0:
+				shards = len(req.PreferredPorts)
+			case len(req.Protocols) > 0:
+				shards = len(req.Protocols)
+			default:
+				shards = 1
+			}
+		}
+		if shards > 8 {
+			return "", gamespec.Spec{}, 0, nil, fmt.Errorf("%w: port_forward supports at most 8 ports per tunnel", ErrInvalidArgument)
+		}
+	case proto.TunnelModeSocks5Gateway:
+		if !node.AllowEgress {
+			return "", gamespec.Spec{}, 0, nil, fmt.Errorf("%w: relay node %s has not enabled full egress gateway (--allow-egress)", ErrInvalidArgument, node.NodeID)
+		}
+		if len(req.PreferredPorts) > 0 {
+			return "", gamespec.Spec{}, 0, nil, fmt.Errorf("%w: socks5_gateway mode does not reserve public ports (omit --public-ports)", ErrInvalidArgument)
+		}
+		spec = gamespec.Spec{
+			ID:          proto.TunnelModeSocks5Gateway,
+			Name:        "SOCKS5 全流量受控出口网关",
+			Description: "通过 WireGuard 隧道与 Relay 公网出口代理 TCP+UDP 互联网流量（禁止内网/元数据访问，受节点限速与月配额约束）。",
+			Protocol:    "both",
+			BuiltIn:     true,
+		}
+		return mode, spec, 0, nil, nil
+	default:
+		return "", gamespec.Spec{}, 0, nil, fmt.Errorf("%w: unsupported tunnel mode %q", ErrInvalidArgument, req.Mode)
+	}
+
+	if len(req.PreferredPorts) > 0 && len(req.PreferredPorts) != shards {
+		return "", gamespec.Spec{}, 0, nil, fmt.Errorf("%w: preferred_ports count %d does not match shard_count %d", ErrInvalidArgument, len(req.PreferredPorts), shards)
+	}
+
+	defaultProto, err := normalizePortProtocol(spec.Protocol)
+	if err != nil {
+		defaultProto = "udp"
+	}
+	portProtocols := make([]string, shards)
+	switch len(req.Protocols) {
+	case 0:
+		for i := range portProtocols {
+			portProtocols[i] = defaultProto
+		}
+	case 1:
+		p, err := normalizePortProtocol(req.Protocols[0])
+		if err != nil {
+			return "", gamespec.Spec{}, 0, nil, err
+		}
+		for i := range portProtocols {
+			portProtocols[i] = p
+		}
+	default:
+		if len(req.Protocols) != shards {
+			return "", gamespec.Spec{}, 0, nil, fmt.Errorf("%w: protocols count %d does not match shard_count %d", ErrInvalidArgument, len(req.Protocols), shards)
+		}
+		for i, rawP := range req.Protocols {
+			p, err := normalizePortProtocol(rawP)
+			if err != nil {
+				return "", gamespec.Spec{}, 0, nil, err
+			}
+			portProtocols[i] = p
+		}
+	}
+
+	for _, p := range portProtocols {
+		if (p == "tcp" || p == "both") && !node.AllowTCP {
+			return "", gamespec.Spec{}, 0, nil, fmt.Errorf("%w: relay node %s has not enabled TCP forwarding (--allow-tcp)", ErrInvalidArgument, node.NodeID)
+		}
+	}
+	return mode, spec, shards, portProtocols, nil
+}
+
+func allocatePreferredPorts(
+	preferred []uint16,
+	node proto.NodeRecord,
+	existing map[string]proto.TunnelLease,
+	exclude []uint16,
+) ([]uint16, error) {
+	seenReq := make(map[uint16]struct{}, len(preferred))
+	excluded := make(map[uint16]struct{}, len(exclude))
+	for _, ex := range exclude {
+		if ex > 0 {
+			excluded[ex] = struct{}{}
+		}
+	}
+	occupied := make(map[uint16]struct{})
+	for _, tun := range existing {
+		if tun.NodeID == node.NodeID && tun.Status == proto.TunnelStatusActive {
+			for _, p := range tun.Ports {
+				occupied[p] = struct{}{}
+			}
+		}
+	}
+
+	out := make([]uint16, len(preferred))
+	for i, p := range preferred {
+		if p == 0 {
+			return nil, fmt.Errorf("%w: preferred port cannot be 0", ErrInvalidArgument)
+		}
+		if _, dup := seenReq[p]; dup {
+			return nil, fmt.Errorf("%w: duplicate preferred port %d", ErrInvalidArgument, p)
+		}
+		seenReq[p] = struct{}{}
+
+		if p < node.PortRangeStart || p > node.PortRangeEnd {
+			return nil, fmt.Errorf("%w: preferred port %d is outside node %s open range %d-%d",
+				ErrInvalidArgument, p, node.NodeID, node.PortRangeStart, node.PortRangeEnd)
+		}
+		if node.WGPort > 0 && p == node.WGPort {
+			return nil, fmt.Errorf("%w: preferred port %d conflicts with node WireGuard listen port", ErrInvalidArgument, p)
+		}
+		if node.UDPProbePort > 0 && p == node.UDPProbePort {
+			return nil, fmt.Errorf("%w: preferred port %d is reserved for node reachability probe", ErrInvalidArgument, p)
+		}
+		if _, isEx := excluded[p]; isEx {
+			return nil, fmt.Errorf("%w: preferred port %d is excluded locally", ErrPortConflict, p)
+		}
+		if _, used := occupied[p]; used {
+			return nil, fmt.Errorf("%w: public port %d is already occupied by another client on node %s",
+				ErrPortConflict, p, node.NodeID)
+		}
+		out[i] = p
+	}
+	return out, nil
 }

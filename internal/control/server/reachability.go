@@ -18,8 +18,9 @@ import (
 	"dst-wg-relay/internal/pkg/proto"
 )
 
-// ReachabilityProbeFn checks external reachability of a node's TCP probe endpoint and UDP echo port.
-type ReachabilityProbeFn func(ctx context.Context, node proto.NodeRecord) (tcpOK *bool, udpOK *bool)
+// ReachabilityProbeFn checks external reachability of a node's HTTP probe endpoint,
+// UDP echo port, and (when AllowTCP is enabled) TCP echo port.
+type ReachabilityProbeFn func(ctx context.Context, node proto.NodeRecord) (tcpOK *bool, udpOK *bool, tcpPortOK *bool)
 
 const defaultReachabilityInterval = 60 * time.Second
 
@@ -56,17 +57,18 @@ func (s *Server) scheduleReachabilityProbe(rec proto.NodeRecord, force bool) {
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		tcpOK, udpOK := s.probeFn(ctx, nodeSnapshot)
-		if tcpOK == nil && udpOK == nil {
+		tcpOK, udpOK, tcpPortOK := s.probeFn(ctx, nodeSnapshot)
+		if tcpOK == nil && udpOK == nil && tcpPortOK == nil {
 			return
 		}
-		_ = s.alloc.UpdateNodeReachability(nodeSnapshot.NodeID, nodeSnapshot.InstanceID, tcpOK, udpOK, s.nowFn().UTC())
+		_ = s.alloc.UpdateNodeReachability(nodeSnapshot.NodeID, nodeSnapshot.InstanceID, tcpOK, udpOK, tcpPortOK, s.nowFn().UTC())
 	}()
 }
 
-// DefaultNodeReachabilityProbe performs lightweight HTTP GET on ProbeURL and UDP echo check on UDPProbePort.
-func DefaultNodeReachabilityProbe(ctx context.Context, node proto.NodeRecord) (*bool, *bool) {
-	var tcpOK, udpOK *bool
+// DefaultNodeReachabilityProbe performs lightweight HTTP GET on ProbeURL, UDP echo check on UDPProbePort,
+// and TCP echo check on UDPProbePort when the node enables AllowTCP.
+func DefaultNodeReachabilityProbe(ctx context.Context, node proto.NodeRecord) (*bool, *bool, *bool) {
+	var tcpOK, udpOK, tcpPortOK *bool
 
 	probeURL := strings.TrimSpace(node.ProbeURL)
 	if probeURL != "" && !isTestNetURL(probeURL) {
@@ -84,12 +86,16 @@ func DefaultNodeReachabilityProbe(ctx context.Context, node proto.NodeRecord) (*
 			}
 		}
 		if targetHost != "" {
-			ok := checkUDPEchoProbe(ctx, targetHost, node.UDPProbePort)
+			ok := checkEchoProbe(ctx, "udp4", targetHost, node.UDPProbePort)
 			udpOK = &ok
+			if node.AllowTCP {
+				tOK := checkEchoProbe(ctx, "tcp4", targetHost, node.UDPProbePort)
+				tcpPortOK = &tOK
+			}
 		}
 	}
 
-	return tcpOK, udpOK
+	return tcpOK, udpOK, tcpPortOK
 }
 
 func checkHTTPProbe(ctx context.Context, rawURL string) bool {
@@ -110,13 +116,13 @@ func checkHTTPProbe(ctx context.Context, rawURL string) bool {
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
-func checkUDPEchoProbe(ctx context.Context, host string, port uint16) bool {
+func checkEchoProbe(ctx context.Context, network, host string, port uint16) bool {
 	addr := net.JoinHostPort(host, strconv.Itoa(int(port)))
 	var dialer net.Dialer
 	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	conn, err := dialer.DialContext(dialCtx, "udp4", addr)
+	conn, err := dialer.DialContext(dialCtx, network, addr)
 	if err != nil {
 		return false
 	}
@@ -128,7 +134,7 @@ func checkUDPEchoProbe(ctx context.Context, host string, port uint16) bool {
 		return false
 	}
 	nonce := hex.EncodeToString(nonceBytes[:])
-	if _, err := fmt.Fprintf(conn, "DWRPROBE:%s", nonce); err != nil {
+	if _, err := fmt.Fprintf(conn, "DWRPROBE:%s\n", nonce); err != nil {
 		return false
 	}
 	buf := make([]byte, 128)

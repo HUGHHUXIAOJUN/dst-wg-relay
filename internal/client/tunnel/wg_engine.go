@@ -70,6 +70,12 @@ func (e *WireGuardEngine) Start(ctx context.Context, lease proto.TunnelLease, pr
 		return fmt.Errorf("bring wireguard device up: %w", err)
 	}
 
+	var localPorts []uint16
+	if !spec.RequirePortAlign && len(spec.DefaultPorts) > 0 {
+		n := min(len(spec.DefaultPorts), len(lease.Ports))
+		localPorts = append([]uint16(nil), spec.DefaultPorts[:n]...)
+	}
+
 	inj, err := divert.StartProcessSplitter(ctx, divert.SplitterOptions{
 		ClientWGIP:   clientWGIP,
 		ServerWGIP:   serverWGIP,
@@ -77,6 +83,7 @@ func (e *WireGuardEngine) Start(ctx context.Context, lease proto.TunnelLease, pr
 		NodeWGPort:   lease.NodeWGPort,
 		ProcessNames: spec.ProcessNames,
 		ServerPorts:  lease.Ports,
+		LocalPorts:   localPorts,
 		MatchDomain:  spec.MatchesDomain,
 		Logger:       e.Logger,
 	}, mTun.EnqueueOutbound)
@@ -92,6 +99,7 @@ func (e *WireGuardEngine) Start(ctx context.Context, lease proto.TunnelLease, pr
 			"client_wg_ip", clientWGIP.String(),
 			"endpoint", fmt.Sprintf("%s:%d", nodeIP.String(), lease.NodeWGPort),
 			"ports", lease.Ports,
+			"local_ports", localPorts,
 		)
 	}
 

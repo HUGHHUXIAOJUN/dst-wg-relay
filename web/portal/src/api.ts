@@ -33,6 +33,8 @@ export interface GameProfile {
   process_names: string[]
   default_shard_count: number
   max_shard_count: number
+  default_ports?: number[]
+  require_port_align?: boolean
   protocol: string
   allowed_domain_suffixes: string[]
   allowed_cidrs?: string[]
@@ -44,6 +46,7 @@ export interface NodeReachability {
   summary?: string
   tcp_probe_ok?: boolean
   udp_port_ok?: boolean
+  tcp_port_ok?: boolean
   wg_handshake_ok?: boolean
   checked_at?: string
 }
@@ -57,6 +60,8 @@ export interface RelayNode {
   port_range_end: number
   max_tunnels: number
   rate_limit_mbps?: number
+  allow_tcp?: boolean
+  allow_egress?: boolean
   is_private?: boolean
   owner_username?: string
   can_manage?: boolean
@@ -91,9 +96,11 @@ export interface TunnelLease {
   user_id: string
   node_id: string
   game_id: string
+  mode?: string
   client_wg_ip: string
   server_wg_ip: string
   ports: number[]
+  port_protocols?: string[]
   node_public_ip: string
   node_wg_port: number
   dns_server: string

@@ -65,3 +65,35 @@ func TestStartUDPEcho(t *testing.T) {
 		t.Fatalf("expected DWRPONG:abc123, got %q", string(buf[:n]))
 	}
 }
+
+func TestStartTCPEcho(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	closer, port, err := StartTCPEcho(ctx, "127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatalf("StartTCPEcho: %v", err)
+	}
+	defer closer.Close()
+	if port == 0 {
+		t.Fatal("expected non-zero assigned TCP echo port")
+	}
+
+	conn, err := net.DialTCP("tcp4", nil, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
+	if err != nil {
+		t.Fatalf("DialTCP: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write([]byte("DWRPROBE:tcp456\n")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	buf := make([]byte, 64)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if string(buf[:n]) != "DWRPONG:tcp456\n" {
+		t.Fatalf("expected DWRPONG:tcp456\\n, got %q", string(buf[:n]))
+	}
+}

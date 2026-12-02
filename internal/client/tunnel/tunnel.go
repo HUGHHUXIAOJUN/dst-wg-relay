@@ -40,11 +40,20 @@ type DryRunEngine struct {
 func (d *DryRunEngine) Name() string { return "dry-run" }
 
 func (d *DryRunEngine) Start(ctx context.Context, lease proto.TunnelLease, _ string, spec gamespec.Spec) error {
+	var localPorts []uint16
+	if !spec.RequirePortAlign && len(spec.DefaultPorts) > 0 {
+		n := min(len(spec.DefaultPorts), len(lease.Ports))
+		localPorts = spec.DefaultPorts[:n]
+	}
 	d.Logger.Info("[dry-run] tunnel engine started",
 		"tunnel_id", lease.ID,
+		"mode", lease.Mode,
 		"client_wg_ip", lease.ClientWGIP,
 		"endpoint", fmt.Sprintf("%s:%d", lease.NodePublicIP, lease.NodeWGPort),
 		"allocated_ports", lease.Ports,
+		"local_ports", localPorts,
+		"require_port_align", spec.RequirePortAlign,
+		"port_protocols", lease.PortProtocols,
 		"dns_redirect", lease.DNSServer,
 		"target_processes", spec.ProcessNames,
 	)
@@ -55,33 +64,45 @@ func (d *DryRunEngine) Start(ctx context.Context, lease proto.TunnelLease, _ str
 
 // ClientStatus exposes live client state for `host-client status`.
 type ClientStatus struct {
-	TunnelID          string    `json:"tunnel_id"`
-	NodeID            string    `json:"node_id"`
-	GameID            string    `json:"game_id"`
-	SessionKey        string    `json:"session_key"`
-	PublicConnectAddr string    `json:"public_connect_addr"`
-	Ports             []uint16  `json:"ports"`
-	ClientWGIP        string    `json:"client_wg_ip"`
-	PublicKey         string    `json:"client_public_key"`
-	Engine            string    `json:"engine"`
-	ExpiresAt         time.Time `json:"expires_at"`
-	LastHeartbeatAt   time.Time `json:"last_heartbeat_at"`
-	LastError         string    `json:"last_error,omitempty"`
+	TunnelID          string          `json:"tunnel_id"`
+	NodeID            string          `json:"node_id"`
+	GameID            string          `json:"game_id"`
+	Mode              string          `json:"mode,omitempty"`
+	SessionKey        string          `json:"session_key"`
+	PublicConnectAddr string          `json:"public_connect_addr"`
+	Socks5Addr        string          `json:"socks5_addr,omitempty"`
+	Ports             []uint16        `json:"ports"`
+	LocalPorts        []uint16        `json:"local_ports,omitempty"`
+	PortProtocols     []string        `json:"port_protocols,omitempty"`
+	Forwards          []ForwardTarget `json:"forwards,omitempty"`
+	ClientWGIP        string          `json:"client_wg_ip"`
+	PublicKey         string          `json:"client_public_key"`
+	Engine            string          `json:"engine"`
+	ExpiresAt         time.Time       `json:"expires_at"`
+	LastHeartbeatAt   time.Time       `json:"last_heartbeat_at"`
+	LastError         string          `json:"last_error,omitempty"`
 }
 
 // Session manages one client tunnel lease lifecycle against the Control Plane.
 type Session struct {
-	ControlURL   string
-	AuthToken    string // Optional token (required when connecting to a private relay node)
-	UserID       string
-	NodeID       string
-	Game         gamespec.Spec
-	SessionKey   string
-	ShardCount   int
-	ExcludePorts []uint16
-	KeyPair      wgkey.KeyPair // Optional persistent X25519 keys for 3.2 idempotent reconnect
-	Engine       Engine
-	Logger       *slog.Logger
+	ControlURL           string
+	AuthToken            string // Optional token (required when connecting to a private relay node)
+	UserID               string
+	NodeID               string
+	Game                 gamespec.Spec
+	Mode                 string
+	Protocols            []string
+	PreferredPorts       []uint16
+	LocalPorts           []uint16
+	ProcessNamesOverride []string
+	Forwards             []ForwardTarget
+	Socks5ListenAddr     string
+	SessionKey           string
+	ShardCount           int
+	ExcludePorts         []uint16
+	KeyPair              wgkey.KeyPair // Optional persistent X25519 keys for 3.2 idempotent reconnect
+	Engine               Engine
+	Logger               *slog.Logger
 
 	httpClient   *http.Client
 	lease        proto.TunnelLease
@@ -98,6 +119,9 @@ func (s *Session) StatusSnapshot() ClientStatus {
 	defer s.statusMu.RUnlock()
 	cp := s.status
 	cp.Ports = append([]uint16(nil), s.status.Ports...)
+	cp.LocalPorts = append([]uint16(nil), s.status.LocalPorts...)
+	cp.PortProtocols = append([]string(nil), s.status.PortProtocols...)
+	cp.Forwards = append([]ForwardTarget(nil), s.status.Forwards...)
 	return cp
 }
 
@@ -125,8 +149,11 @@ func (s *Session) Acquire(ctx context.Context) (proto.TunnelLease, error) {
 		UserID:          s.UserID,
 		NodeID:          nodeID,
 		GameID:          s.Game.ID,
+		Mode:            s.Mode,
 		SessionKey:      s.SessionKey,
 		ShardCount:      s.ShardCount,
+		Protocols:       append([]string(nil), s.Protocols...),
+		PreferredPorts:  append([]uint16(nil), s.PreferredPorts...),
 		ClientPublicKey: s.KeyPair.PublicKey,
 		ExcludePorts:    s.ExcludePorts,
 	}
@@ -136,8 +163,22 @@ func (s *Session) Acquire(ctx context.Context) (proto.TunnelLease, error) {
 	}
 	s.lease = resp.Tunnel
 	if resp.GameSpec.ID != "" {
-		s.Game = resp.GameSpec
+		s.Game = gamespec.CloneSpec(resp.GameSpec)
 	}
+	if len(s.ProcessNamesOverride) > 0 {
+		s.Game.ProcessNames = mergeUniqueStrings(s.Game.ProcessNames, s.ProcessNamesOverride)
+	}
+	var effectiveLocalPorts []uint16
+	if len(s.LocalPorts) > 0 {
+		n := min(len(s.LocalPorts), len(s.lease.Ports))
+		effectiveLocalPorts = append([]uint16(nil), s.LocalPorts[:n]...)
+		s.Game.RequirePortAlign = false
+		s.Game.DefaultPorts = effectiveLocalPorts
+	} else if !s.Game.RequirePortAlign && len(s.Game.DefaultPorts) > 0 {
+		n := min(len(s.Game.DefaultPorts), len(s.lease.Ports))
+		effectiveLocalPorts = append([]uint16(nil), s.Game.DefaultPorts[:n]...)
+	}
+
 	s.controlToken = resp.ControlToken
 	s.hbInterval = time.Duration(resp.HeartbeatIntervalSec) * time.Second
 	if s.hbInterval <= 0 {
@@ -147,15 +188,28 @@ func (s *Session) Acquire(ctx context.Context) (proto.TunnelLease, error) {
 	pubAddr := ""
 	if len(s.lease.Ports) > 0 {
 		pubAddr = fmt.Sprintf("%s:%d", s.lease.NodePublicIP, s.lease.Ports[0])
+	} else if s.Socks5ListenAddr != "" {
+		pubAddr = "socks5://" + s.Socks5ListenAddr
+	}
+	forwardsCopy := append([]ForwardTarget(nil), s.Forwards...)
+	for i := range forwardsCopy {
+		if i < len(s.lease.Ports) {
+			forwardsCopy[i].PublicPort = s.lease.Ports[i]
+		}
 	}
 	s.statusMu.Lock()
 	s.status = ClientStatus{
 		TunnelID:          s.lease.ID,
 		NodeID:            s.lease.NodeID,
 		GameID:            s.lease.GameID,
+		Mode:              s.lease.Mode,
 		SessionKey:        s.lease.SessionKey,
 		PublicConnectAddr: pubAddr,
+		Socks5Addr:        s.Socks5ListenAddr,
 		Ports:             append([]uint16(nil), s.lease.Ports...),
+		LocalPorts:        effectiveLocalPorts,
+		PortProtocols:     append([]string(nil), s.lease.PortProtocols...),
+		Forwards:          forwardsCopy,
 		ClientWGIP:        s.lease.ClientWGIP,
 		PublicKey:         s.KeyPair.PublicKey,
 		Engine:            s.Engine.Name(),
@@ -303,4 +357,24 @@ func (s *Session) doJSON(ctx context.Context, method, path string, reqBody, resp
 		return json.NewDecoder(resp.Body).Decode(respBody)
 	}
 	return nil
+}
+
+func mergeUniqueStrings(base, extra []string) []string {
+	out := make([]string, 0, len(base)+len(extra))
+	seen := make(map[string]struct{}, len(base)+len(extra))
+	for _, list := range [][]string{base, extra} {
+		for _, item := range list {
+			v := strings.TrimSpace(item)
+			if v == "" {
+				continue
+			}
+			k := strings.ToLower(v)
+			if _, ok := seen[k]; ok {
+				continue
+			}
+			seen[k] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	return out
 }

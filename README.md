@@ -129,6 +129,41 @@ relay-agent release                     # 从控制面释放当前节点、踢�
 host-client stop
 ```
 
+### 3.1 通用 TCP/UDP 本地服务端口转发（Web / 后端 / 任意端口穿透）
+无需 WinDivert 驱动或管理员权限，基于用户态 WireGuard + gVisor `netstack` 把本机或局域网内的任意服务映射至中转机公网端口（需目标节点启动 `relay-agent` 时开启 `--allow-tcp`）：
+
+```bash
+# 1. 中转节点开启 TCP+UDP 转发能力（建议搭配 --private 作为私有穿透节点）
+sudo relay-agent run --control https://ctrl.example.com --enroll-token <TOKEN> \
+  --node-id my-fwd --public-ip <公网IP> --allow-tcp --private
+
+# 2. 客户端把本地 localhost:2888 Web 服务和 7777/udp 服务同时暴露到公网（支持开机自启）
+host-client run --control https://ctrl.example.com --token <TOKEN> --node my-fwd \
+  --forward 127.0.0.1:2888 --forward udp:127.0.0.1:7777
+```
+
+### 3.2 通用游戏“免改配置”端口改写 NAT 与自定义公网端口
+* **饥荒默认对齐模式**：传入 `--cluster-dir "<存档路径>"` 时保持自动修改 `server.ini` 对齐公网端口，兼容官方大厅上报。
+* **免改本地端口改写模式**：如 `--game palworld`（自动识别本地 `8211/udp` ↔ 公网随机端口），或对节点已开放的自定义模板手动覆盖：
+  ```bash
+  # 本地游戏固定监听 25565，向支持该模板与 --allow-tcp 的节点申请指定公网端口 20025（若被占用或未开放会被节点拒绝）
+  host-client run --control https://ctrl.example.com --token <TOKEN> --node my-fwd \
+    --game mc --local-ports 25565 --public-ports 20025 --proto tcp --process-names java.exe
+  ```
+
+### 3.3 全流量受控出口 / SOCKS5 网关模式（`--allow-egress` + `--socks5`）
+无需系统级虚拟网卡与管理员权限，即可让浏览器 / 终端 / curl / 游戏启动器将全流量（TCP + UDP + 隧道内 DNS 解析）通过 WireGuard 经中转机公网出口发出（节点默认关闭，需显式开启 `--allow-egress` 并自动屏蔽内网/云元数据防 SSRF）：
+
+```bash
+# 1. 中转节点开启受控出口网关（强烈建议配合 --private 与 --rate-mbps / --monthly-limit-gb）
+sudo relay-agent run --control https://ctrl.example.com --enroll-token <TOKEN> \
+  --node-id my-egress --public-ip <公网IP> --allow-egress --private
+
+# 2. 客户端启动本地 RFC1928 SOCKS5 代理（支持 TCP + UDP + 可选账号认证，不消耗公网 DNAT 端口）
+host-client run --control https://ctrl.example.com --token <TOKEN> --node my-egress \
+  --socks5 127.0.0.1:10808
+```
+
 ### 4. 单台服务器同时接入多个控制面板（方案 B：多实例隔离）
 使用 `--instance` 为每个面板分配独立的 WireGuard 接口、端口池、内网网段、测速端口与 `nftables` 表，互不干扰（一个面板释放节点不会影响另一面板）：
 

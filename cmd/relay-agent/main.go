@@ -94,6 +94,8 @@ func runAgent(args []string) {
 	peerUDPPPS := fs.Int("peer-udp-pps", 5000, "Per-peer outbound UDP packets/sec cap (inbound allows 2x; 0 disables flood guard)")
 	peerUDPBurst := fs.Int("peer-udp-burst", 2000, "Per-peer outbound UDP burst packets before rate limit drops (inbound allows 2x)")
 	isPrivate := fs.Bool("private", false, "Register as a private node (visible only to its owner)")
+	allowTCP := fs.Bool("allow-tcp", envBool("DWR_ALLOW_TCP", false), "Enable TCP DNAT port forwarding for Web/backend/custom TCP services (opt-in; keep false for pure UDP game relay)")
+	allowEgress := fs.Bool("allow-egress", envBool("DWR_ALLOW_EGRESS", false), "Enable full outbound internet gateway for SOCKS5 clients (blocks cloud metadata & RFC1918; use --private for personal gateways)")
 	enableDNS := fs.Bool("dns-proxy", false, "Start relay whitelist DNS proxy on <server_wg_ip>:53")
 	dnsListen := fs.String("dns-listen", "", "Override DNS listen address (default <server_wg_ip>:53)")
 	upstreamDNS := fs.String("upstream-dns", "1.1.1.1:53", "Upstream recursive DNS server")
@@ -218,6 +220,8 @@ func runAgent(args []string) {
 		WGPort:          uint16(*wgPort),
 		PortStart:       uint16(*portStart),
 		PortEnd:         uint16(*portEnd),
+		AllowTCP:        *allowTCP,
+		AllowEgress:     *allowEgress,
 		PeerUDPPPSLimit: *peerUDPPPS,
 		PeerUDPBurst:    *peerUDPBurst,
 	}
@@ -250,13 +254,21 @@ func runAgent(args []string) {
 
 	var probeUDPPort uint16
 	if *udpProbe && *portEnd > *portStart {
-		udpAddr := fmt.Sprintf(":%d", *portEnd)
-		closer, boundPort, udpErr := probe.StartUDPEcho(ctx, udpAddr, logger)
+		probeAddr := fmt.Sprintf(":%d", *portEnd)
+		closer, boundPort, udpErr := probe.StartUDPEcho(ctx, probeAddr, logger)
 		if udpErr != nil {
-			logger.Warn("failed to bind udp reachability probe port; disabling udp check", "addr", udpAddr, "err", udpErr)
+			logger.Warn("failed to bind udp reachability probe port; disabling udp check", "addr", probeAddr, "err", udpErr)
 		} else {
 			defer closer.Close()
 			probeUDPPort = boundPort
+		}
+		if *allowTCP {
+			tcpCloser, _, tcpErr := probe.StartTCPEcho(ctx, probeAddr, logger)
+			if tcpErr != nil {
+				logger.Warn("failed to bind tcp reachability probe port; check firewall/port conflict", "addr", probeAddr, "err", tcpErr)
+			} else {
+				defer tcpCloser.Close()
+			}
 		}
 	}
 
@@ -286,6 +298,8 @@ func runAgent(args []string) {
 			PortRangeEnd:             uint16(*portEnd),
 			MaxTunnels:               *maxTunnels,
 			RateLimitMbps:            *rateMbps,
+			AllowTCP:                 *allowTCP,
+			AllowEgress:              *allowEgress,
 			IsPrivate:                *isPrivate,
 			NodeToken:                relayID.NodeToken,
 			TrafficMode:              normalizedTrafficMode,
@@ -788,7 +802,7 @@ func handleServiceCmd(args []string) {
 
 func printUsage() {
 	fmt.Print(`Usage:
-  relay-agent [run] [flags]             Start relay agent (supports --private, --enroll-token, --instance, etc.)
+  relay-agent [run] [flags]             Start relay agent (supports --private, --allow-tcp, --allow-egress, --enroll-token, --instance)
   relay-agent status [--instance name]  Show live running status and autostart state
   relay-agent stop | restart [--instance name]
   relay-agent release [--instance name] [--control URL --node-id ID --enroll-token TOKEN]
@@ -887,6 +901,18 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envBool(key string, fallback bool) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
 }
 
 func parseIdleTimeout(raw string) (time.Duration, error) {

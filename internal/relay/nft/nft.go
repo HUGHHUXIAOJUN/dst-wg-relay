@@ -17,11 +17,12 @@ import (
 
 const defaultTableName = "dst_relay"
 
-// PortMapping forwards one public UDP port on the relay to a client's tunnel IP and port.
+// PortMapping forwards one public UDP/TCP port on the relay to a client's tunnel IP and port.
 type PortMapping struct {
 	PublicPort uint16
 	TargetIP   string
 	TargetPort uint16
+	Protocol   string // "udp" (default when empty), "tcp", or "both"
 }
 
 // Config configures interface names, table isolation, and port range used in generated nftables rules.
@@ -32,8 +33,10 @@ type Config struct {
 	WGPort          uint16
 	PortStart       uint16
 	PortEnd         uint16
-	PeerUDPPPSLimit int // Per-peer outbound UDP packets/sec limit (0 disables; inbound allows 2x)
-	PeerUDPBurst    int // Token-bucket burst packets before UDP flood drop triggers
+	AllowTCP        bool // Enable @tcp_port_to_peer DNAT + SYN guard (opt-in)
+	AllowEgress     bool // Enable full internet outbound NAT (still blocks RFC1918/metadata/CGNAT/loopback)
+	PeerUDPPPSLimit int  // Per-peer outbound UDP packets/sec limit (0 disables; inbound allows 2x)
+	PeerUDPBurst    int  // Token-bucket burst packets before UDP flood drop triggers
 }
 
 // Manager applies relay NAT and egress whitelist policies.
@@ -57,6 +60,32 @@ func RenderBaseRuleset(cfg Config) string {
 		} else {
 			dnatRule = fmt.Sprintf(`iifname "%s" udp dport %d-%d dnat ip to udp dport map @port_to_peer`, pubIface, cfg.PortStart, cfg.PortEnd)
 		}
+	}
+
+	var tcpMapBlock, tcpDNATRule, tcpSynSet, tcpSynRule string
+	if cfg.AllowTCP {
+		tcpMapBlock = `
+    map tcp_port_to_peer {
+        type inet_service : ipv4_addr . inet_service
+    }
+`
+		if cfg.PortStart > 0 && cfg.PortEnd >= cfg.PortStart {
+			tcpDNATRule = fmt.Sprintf("\n        iifname %q tcp dport %d-%d dnat ip to tcp dport map @tcp_port_to_peer", pubIface, cfg.PortStart, cfg.PortEnd)
+		} else {
+			tcpDNATRule = fmt.Sprintf("\n        iifname %q meta l4proto tcp dnat ip to tcp dport map @tcp_port_to_peer", pubIface)
+		}
+		tcpSynSet = `
+    set peer_tcp_syn_limit {
+        type ipv4_addr
+        size 65535
+        flags dynamic,timeout
+        timeout 5m
+    }
+`
+		tcpSynRule = fmt.Sprintf(
+			"        iifname %q oifname %q ct status dnat tcp flags syn / fin,syn,rst,ack update @peer_tcp_syn_limit { ip daddr limit rate over 500/second burst 500 packets } counter drop\n",
+			pubIface, wgIface,
+		)
 	}
 
 	var floodSets, floodRules string
@@ -91,6 +120,20 @@ func RenderBaseRuleset(cfg Config) string {
 		)
 	}
 
+	egressForwardRules := fmt.Sprintf(
+		"        iifname %q oifname %q ip daddr @egress_whitelist accept\n"+
+			"        iifname %q oifname %q ip daddr @static_egress_cidrs accept\n"+
+			"        iifname %q oifname %q drop",
+		wgIface, pubIface, wgIface, pubIface, wgIface, pubIface,
+	)
+	if cfg.AllowEgress {
+		egressForwardRules = fmt.Sprintf(
+			"        iifname %q oifname %q ip daddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 } drop\n"+
+				"        iifname %q oifname %q accept",
+			wgIface, pubIface, wgIface, pubIface,
+		)
+	}
+
 	return fmt.Sprintf(`add table ip %[1]s
 flush table ip %[1]s
 
@@ -98,7 +141,7 @@ table ip %[1]s {
     map port_to_peer {
         type inet_service : ipv4_addr . inet_service
     }
-
+%[7]s
     set egress_whitelist {
         type ipv4_addr
         flags timeout
@@ -109,10 +152,10 @@ table ip %[1]s {
         type ipv4_addr
         flags interval
     }
-%[5]s
+%[5]s%[9]s
     chain prerouting {
         type nat hook prerouting priority dstnat; policy accept;
-        %[4]s
+        %[4]s%[8]s
     }
 
     chain postrouting {
@@ -124,38 +167,66 @@ table ip %[1]s {
     chain forward {
         type filter hook forward priority filter; policy accept;
 %[6]s        ct state established,related accept
-        iifname "%[2]s" oifname "%[3]s" ct status dnat accept
-        iifname "%[3]s" oifname "%[2]s" ip daddr @egress_whitelist accept
-        iifname "%[3]s" oifname "%[2]s" ip daddr @static_egress_cidrs accept
-        iifname "%[3]s" oifname "%[2]s" drop
+%[10]s        iifname "%[2]s" oifname "%[3]s" ct status dnat accept
+%[11]s
         iifname "%[3]s" oifname != "%[2]s" drop
     }
 }
-`, table, pubIface, wgIface, dnatRule, floodSets, floodRules)
+`, table, pubIface, wgIface, dnatRule, floodSets, floodRules, tcpMapBlock, tcpDNATRule, tcpSynSet, tcpSynRule, egressForwardRules)
 }
 
-// RenderPortMapSyncScript builds an atomic `nft -f -` script replacing all port mappings
+// RenderPortMapSyncScript builds an atomic `nft -f -` script replacing UDP port mappings
 // without disturbing @egress_whitelist entries.
 func RenderPortMapSyncScript(table string, mappings []PortMapping) string {
+	return RenderPortMapSyncScriptWithTCP(table, false, mappings)
+}
+
+// RenderPortMapSyncScriptWithTCP builds an atomic `nft -f -` script replacing UDP (and when allowTCP=true,
+// TCP) DNAT port mappings without disturbing @egress_whitelist entries.
+func RenderPortMapSyncScriptWithTCP(table string, allowTCP bool, mappings []PortMapping) string {
 	table = SanitizeTableName(table)
 	sorted := make([]PortMapping, len(mappings))
 	copy(sorted, mappings)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].PublicPort < sorted[j].PublicPort })
 
-	var b strings.Builder
-	fmt.Fprintf(&b, "flush map ip %s port_to_peer\n", table)
-	if len(sorted) == 0 {
-		return b.String()
+	var udpElems, tcpElems []PortMapping
+	for _, m := range sorted {
+		switch strings.ToLower(strings.TrimSpace(m.Protocol)) {
+		case "tcp":
+			if allowTCP {
+				tcpElems = append(tcpElems, m)
+			}
+		case "both", "tcp+udp", "udp+tcp":
+			udpElems = append(udpElems, m)
+			if allowTCP {
+				tcpElems = append(tcpElems, m)
+			}
+		default: // "", "udp"
+			udpElems = append(udpElems, m)
+		}
 	}
-	fmt.Fprintf(&b, "add element ip %s port_to_peer { ", table)
-	for i, m := range sorted {
+
+	var b strings.Builder
+	writePortMapBlock(&b, table, "port_to_peer", udpElems)
+	if allowTCP {
+		writePortMapBlock(&b, table, "tcp_port_to_peer", tcpElems)
+	}
+	return b.String()
+}
+
+func writePortMapBlock(b *strings.Builder, table, mapName string, elems []PortMapping) {
+	fmt.Fprintf(b, "flush map ip %s %s\n", table, mapName)
+	if len(elems) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "add element ip %s %s { ", table, mapName)
+	for i, m := range elems {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		fmt.Fprintf(&b, "%d : %s . %d", m.PublicPort, m.TargetIP, m.TargetPort)
+		fmt.Fprintf(b, "%d : %s . %d", m.PublicPort, m.TargetIP, m.TargetPort)
 	}
 	b.WriteString(" }\n")
-	return b.String()
 }
 
 // RenderAllowEgressScript adds IPv4 addresses into @egress_whitelist with explicit TTLs.
@@ -276,7 +347,7 @@ func (m *CLIManager) EnsureBase(ctx context.Context) error {
 }
 
 func (m *CLIManager) SyncPortMappings(ctx context.Context, mappings []PortMapping) error {
-	return runNFT(ctx, RenderPortMapSyncScript(m.cfg.TableName, mappings))
+	return runNFT(ctx, RenderPortMapSyncScriptWithTCP(m.cfg.TableName, m.cfg.AllowTCP, mappings))
 }
 
 func (m *CLIManager) AllowEgressIPs(ctx context.Context, ips []netip.Addr, ttl time.Duration) error {
@@ -327,7 +398,7 @@ func (d *DryRunManager) EnsureBase(_ context.Context) error {
 func (d *DryRunManager) SyncPortMappings(_ context.Context, mappings []PortMapping) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	script := strings.TrimSpace(RenderPortMapSyncScript(d.cfg.TableName, mappings))
+	script := strings.TrimSpace(RenderPortMapSyncScriptWithTCP(d.cfg.TableName, d.cfg.AllowTCP, mappings))
 	if script != d.lastSync {
 		d.lastSync = script
 		d.logger.Info("[dry-run] nft port_to_peer updated", "count", len(mappings), "script", script)

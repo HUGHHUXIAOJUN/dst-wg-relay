@@ -501,6 +501,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "traffic_exceeded", err.Error())
 	case errors.Is(err, allocator.ErrNodeCapacityFull):
 		writeError(w, http.StatusConflict, "capacity_full", err.Error())
+	case errors.Is(err, allocator.ErrPortConflict):
+		writeError(w, http.StatusConflict, "port_conflict", err.Error())
 	case errors.Is(err, allocator.ErrNodeConflict):
 		writeError(w, http.StatusConflict, "node_conflict", err.Error())
 	default:

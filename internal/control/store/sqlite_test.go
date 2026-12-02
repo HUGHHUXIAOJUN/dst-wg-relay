@@ -40,6 +40,8 @@ func TestSQLiteStoreRoundTripAndJSONMigration(t *testing.T) {
 			PortRangeEnd:   20100,
 			MaxTunnels:     10,
 			IsPrivate:      true,
+			AllowTCP:       true,
+			AllowEgress:    true,
 			OwnerUsername:  "alice",
 			CustomGames:    []gamespec.Spec{{ID: "mc", Name: "MC"}},
 			LastSeenAt:     now,
@@ -48,11 +50,13 @@ func TestSQLiteStoreRoundTripAndJSONMigration(t *testing.T) {
 			ID:              "tun_1",
 			UserID:          "u1",
 			NodeID:          "n1",
-			GameID:          "dst",
+			GameID:          "port-forward",
+			Mode:            proto.TunnelModePortForward,
 			ClientPublicKey: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
 			ClientWGIP:      "10.66.0.2",
 			ServerWGIP:      "10.66.0.1",
 			Ports:           []uint16{20000, 20001},
+			PortProtocols:   []string{"tcp", "both"},
 			Status:          proto.TunnelStatusActive,
 			CreatedAt:       now,
 			ExpiresAt:       now.Add(3 * time.Minute),
@@ -91,10 +95,10 @@ func TestSQLiteStoreRoundTripAndJSONMigration(t *testing.T) {
 	if snap.Users["alice"].EnrollToken != "enr_alice" || snap.EnrollTokens["enr_alice"] != "alice" {
 		t.Fatalf("expected user & enroll token persisted, got users=%+v enrolls=%+v", snap.Users, snap.EnrollTokens)
 	}
-	if len(snap.Nodes["n1"].CustomGames) != 1 || snap.Nodes["n1"].CustomGames[0].ID != "mc" {
-		t.Fatalf("expected node custom games persisted, got %+v", snap.Nodes["n1"])
+	if len(snap.Nodes["n1"].CustomGames) != 1 || snap.Nodes["n1"].CustomGames[0].ID != "mc" || !snap.Nodes["n1"].AllowTCP || !snap.Nodes["n1"].AllowEgress {
+		t.Fatalf("expected node custom games, allow_tcp & allow_egress persisted, got %+v", snap.Nodes["n1"])
 	}
-	if len(snap.Tunnels["tun_1"].Ports) != 2 || snap.LoginGuards["user:alice"].Failures != 2 {
+	if len(snap.Tunnels["tun_1"].Ports) != 2 || snap.Tunnels["tun_1"].Mode != proto.TunnelModePortForward || len(snap.Tunnels["tun_1"].PortProtocols) != 2 || snap.Tunnels["tun_1"].PortProtocols[0] != "tcp" || snap.LoginGuards["user:alice"].Failures != 2 {
 		t.Fatalf("expected tunnel and login guard persisted, got tuns=%+v guards=%+v", snap.Tunnels, snap.LoginGuards)
 	}
 }

@@ -16,6 +16,7 @@ func TestMergeWithBuiltinsPreservesDefaultsAndIsolatesCustom(t *testing.T) {
 			{
 				"id": "terraria",
 				"name": "Terraria",
+				"default_ports": [7777, 0, 7777],
 				"process_names": ["TerrariaServer.exe"],
 				"allowed_domain_suffixes": [".terraria.org"],
 				"allowed_cidrs": ["1.2.3.4", "43.130.0.0/16", "invalid-ip"]
@@ -47,6 +48,12 @@ func TestMergeWithBuiltinsPreservesDefaultsAndIsolatesCustom(t *testing.T) {
 	}
 	if got := accepted[0].AllowedCIDRs; len(got) != 2 || got[0] != "1.2.3.4/32" || got[1] != "43.130.0.0/16" {
 		t.Fatalf("unexpected normalized CIDRs: %v", got)
+	}
+	if len(accepted[0].DefaultPorts) != 1 || accepted[0].DefaultPorts[0] != 7777 {
+		t.Fatalf("expected cleaned default_ports [7777], got %v", accepted[0].DefaultPorts)
+	}
+	if !merged["dst"].RequirePortAlign || len(merged["palworld"].DefaultPorts) != 1 || merged["palworld"].DefaultPorts[0] != 8211 {
+		t.Fatalf("unexpected built-in port settings: dst=%+v palworld=%+v", merged["dst"], merged["palworld"])
 	}
 	prefixes := CollectStaticCIDRs(accepted)
 	if len(prefixes) != 2 {

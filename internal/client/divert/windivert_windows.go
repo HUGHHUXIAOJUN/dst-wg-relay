@@ -209,8 +209,8 @@ type winDivertSplitter struct {
 }
 
 func startPlatformSplitter(ctx context.Context, opts SplitterOptions, sink PacketSink) (PacketInjector, error) {
-	if len(opts.ProcessNames) == 0 {
-		return nil, errors.New("at least one target process name is required")
+	if len(opts.ProcessNames) == 0 && len(opts.LocalPorts) == 0 {
+		return nil, errors.New("at least one target process name or local port is required")
 	}
 	api, err := loadWinDivert()
 	if err != nil {
@@ -223,6 +223,7 @@ func startPlatformSplitter(ctx context.Context, opts SplitterOptions, sink Packe
 		ServerWGIP:     opts.ServerWGIP,
 		MatchDomain:    opts.MatchDomain,
 		ServerPorts:    opts.ServerPorts,
+		LocalPorts:     opts.LocalPorts,
 		MaxTCPMSS:      1360,
 		DefaultLocalIP: localIP,
 		DefaultIfIdx:   ifIdx,
@@ -271,7 +272,9 @@ func startPlatformSplitter(ctx context.Context, opts SplitterOptions, sink Packe
 		socketHandle: socketHandle,
 		pidCache:     make(map[uint32]bool),
 	}
-	s.seedExistingProcesses()
+	if len(targetSet) > 0 {
+		s.seedExistingProcesses()
+	}
 
 	go s.runSocketLoop(ctx)
 	go s.runFlowLoop(ctx)
@@ -286,6 +289,7 @@ func startPlatformSplitter(ctx context.Context, opts SplitterOptions, sink Packe
 			"local_ip", localIP.String(),
 			"if_idx", ifIdx,
 			"targets", opts.ProcessNames,
+			"local_ports", opts.LocalPorts,
 			"server_ports", opts.ServerPorts,
 		)
 	}

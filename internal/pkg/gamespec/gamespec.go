@@ -19,6 +19,8 @@ type Spec struct {
 	ProcessNames          []string `json:"process_names"`
 	DefaultShardCount     int      `json:"default_shard_count"`
 	MaxShardCount         int      `json:"max_shard_count"`
+	DefaultPorts          []uint16 `json:"default_ports,omitempty"`
+	RequirePortAlign      bool     `json:"require_port_align,omitempty"`
 	Protocol              string   `json:"protocol"`
 	AllowedDomainSuffixes []string `json:"allowed_domain_suffixes"`
 	AllowedCIDRs          []string `json:"allowed_cidrs,omitempty"`
@@ -46,6 +48,7 @@ func DefaultRegistry() map[string]Spec {
 			},
 			DefaultShardCount: 2,
 			MaxShardCount:     8,
+			RequirePortAlign:  true,
 			Protocol:          "udp",
 			AllowedDomainSuffixes: []string{
 				".klei.com",
@@ -59,14 +62,16 @@ func DefaultRegistry() map[string]Spec {
 		},
 		"palworld": {
 			ID:          "palworld",
-			Name:        "幻兽帕鲁 (Palworld) [模板预留]",
-			Description: "通用 UDP 游戏服务模板示例，后续可直接补充专用适配器。",
+			Name:        "幻兽帕鲁 (Palworld)",
+			Description: "支持免改本地端口（默认 8211/udp ↔ 公网映射端口双向改写 NAT），同时代理 Steam/Epic 认证外网流量。",
 			ProcessNames: []string{
 				"PalServer-Win64-Shipping-Cmd.exe",
+				"PalServer-Win64-Test-Cmd.exe",
 				"PalServer-Linux-Shipping",
 			},
 			DefaultShardCount: 1,
 			MaxShardCount:     2,
+			DefaultPorts:      []uint16{8211},
 			Protocol:          "udp",
 			AllowedDomainSuffixes: []string{
 				".epicgames.com",
@@ -152,6 +157,9 @@ func CloneSpec(s Spec) Spec {
 	if s.ProcessNames != nil {
 		s.ProcessNames = append([]string(nil), s.ProcessNames...)
 	}
+	if s.DefaultPorts != nil {
+		s.DefaultPorts = append([]uint16(nil), s.DefaultPorts...)
+	}
 	if s.AllowedDomainSuffixes != nil {
 		s.AllowedDomainSuffixes = append([]string(nil), s.AllowedDomainSuffixes...)
 	}
@@ -172,8 +180,13 @@ func normalizeCustomSpec(s Spec, id string) Spec {
 	if s.Protocol == "" {
 		s.Protocol = "udp"
 	}
+	s.DefaultPorts = cleanPortSlice(s.DefaultPorts)
 	if s.DefaultShardCount <= 0 {
-		s.DefaultShardCount = 1
+		if len(s.DefaultPorts) > 0 {
+			s.DefaultShardCount = len(s.DefaultPorts)
+		} else {
+			s.DefaultShardCount = 1
+		}
 	}
 	if s.MaxShardCount < s.DefaultShardCount {
 		s.MaxShardCount = s.DefaultShardCount
@@ -182,6 +195,22 @@ func normalizeCustomSpec(s Spec, id string) Spec {
 	s.AllowedDomainSuffixes = cleanStringSlice(s.AllowedDomainSuffixes)
 	s.BuiltIn = false
 	return s
+}
+
+func cleanPortSlice(ports []uint16) []uint16 {
+	var out []uint16
+	seen := make(map[uint16]struct{}, len(ports))
+	for _, p := range ports {
+		if p == 0 {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
 }
 
 func cleanStringSlice(items []string) []string {

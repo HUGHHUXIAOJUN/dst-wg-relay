@@ -195,3 +195,61 @@ func TestBuildICMPEchoReply(t *testing.T) {
 		t.Fatal("expected Echo Reply type=0 to be ignored")
 	}
 }
+
+func TestRewriteTransportPortsUpdatesTCPAndUDPChecksums(t *testing.T) {
+	// 1. UDP checksum verification after source+dest port rewrite.
+	udpPkt := make([]byte, 20+8+4)
+	udpPkt[0] = 0x45
+	binary.BigEndian.PutUint16(udpPkt[2:4], uint16(len(udpPkt)))
+	udpPkt[8] = 64
+	udpPkt[9] = ProtoUDP
+	src := [4]byte{10, 66, 0, 2}
+	dst := [4]byte{198, 51, 100, 99}
+	copy(udpPkt[12:16], src[:])
+	copy(udpPkt[16:20], dst[:])
+	binary.BigEndian.PutUint16(udpPkt[10:12], InternetChecksum(udpPkt[:20]))
+	binary.BigEndian.PutUint16(udpPkt[20:22], 8211)
+	binary.BigEndian.PutUint16(udpPkt[22:24], 49000)
+	binary.BigEndian.PutUint16(udpPkt[24:26], 12)
+	copy(udpPkt[28:], []byte("ping"))
+	binary.BigEndian.PutUint16(udpPkt[26:28], udpChecksum(src, dst, udpPkt[20:]))
+
+	if err := RewriteTransportPorts(udpPkt, 20005, 51000); err != nil {
+		t.Fatalf("RewriteTransportPorts udp: %v", err)
+	}
+	gotUDP := binary.BigEndian.Uint16(udpPkt[26:28])
+	zeroUDP := append([]byte(nil), udpPkt[20:]...)
+	zeroUDP[6], zeroUDP[7] = 0, 0
+	if wantUDP := udpChecksum(src, dst, zeroUDP); gotUDP != wantUDP {
+		t.Fatalf("UDP checksum mismatch after port rewrite: got %#04x want %#04x", gotUDP, wantUDP)
+	}
+
+	// 2. TCP checksum verification after port rewrite.
+	tcpPkt := make([]byte, 20+20+4)
+	tcpPkt[0] = 0x45
+	binary.BigEndian.PutUint16(tcpPkt[2:4], uint16(len(tcpPkt)))
+	tcpPkt[8] = 64
+	tcpPkt[9] = ProtoTCP
+	copy(tcpPkt[12:16], src[:])
+	copy(tcpPkt[16:20], dst[:])
+	binary.BigEndian.PutUint16(tcpPkt[10:12], InternetChecksum(tcpPkt[:20]))
+	binary.BigEndian.PutUint16(tcpPkt[20:22], 25565)
+	binary.BigEndian.PutUint16(tcpPkt[22:24], 54321)
+	tcpPkt[32] = 5 << 4
+	tcpPkt[33] = 0x18 // PSH+ACK
+	copy(tcpPkt[40:], []byte("mc01"))
+	binary.BigEndian.PutUint16(tcpPkt[36:38], tcpChecksum(src, dst, tcpPkt[20:]))
+
+	if err := RewriteTransportPorts(tcpPkt, 20010, 0); err != nil {
+		t.Fatalf("RewriteTransportPorts tcp: %v", err)
+	}
+	if binary.BigEndian.Uint16(tcpPkt[20:22]) != 20010 || binary.BigEndian.Uint16(tcpPkt[22:24]) != 54321 {
+		t.Fatalf("unexpected TCP ports after rewrite")
+	}
+	gotTCP := binary.BigEndian.Uint16(tcpPkt[36:38])
+	zeroTCP := append([]byte(nil), tcpPkt[20:]...)
+	zeroTCP[16], zeroTCP[17] = 0, 0
+	if wantTCP := tcpChecksum(src, dst, zeroTCP); gotTCP != wantTCP {
+		t.Fatalf("TCP checksum mismatch after port rewrite: got %#04x want %#04x", gotTCP, wantTCP)
+	}
+}

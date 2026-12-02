@@ -108,8 +108,81 @@ const cmdIdleTimeout = ref('never')
 const cmdTrafficMode = ref('auto')
 const cmdMonthlyLimitGB = ref(0)
 const cmdPrivate = ref(true)
+const cmdAllowTCP = ref(false)
+const cmdAllowEgress = ref(false)
 const cmdCustomTemplates = ref(false)
 const cmdCustomNote = ref('')
+
+// 节点详情内的客户端启动命令生成器
+const clientMode = ref<'game_dst' | 'game_custom' | 'port_forward' | 'socks5_gateway'>('game_dst')
+const clientDstClusterDir = ref('')
+const clientGameId = ref('palworld')
+const clientLocalPorts = ref('8211')
+const clientPublicPorts = ref('')
+const clientProto = ref('udp')
+const clientProcessNames = ref('')
+const clientForwardTarget = ref('127.0.0.1:2888')
+const clientSocksAddr = ref('127.0.0.1:10808')
+
+const selectedNodeAvailableGames = computed<GameProfile[]>(() => {
+  const merged = new Map<string, GameProfile>()
+  for (const g of games.value) {
+    merged.set(g.id, g)
+  }
+  if (selectedNode.value?.custom_games) {
+    for (const cg of selectedNode.value.custom_games) {
+      merged.set(cg.id, cg)
+    }
+  }
+  return Array.from(merged.values())
+})
+
+const generatedClientCommand = computed(() => {
+  const node = selectedNode.value
+  if (!node) return ''
+  const ctrl = window.location.origin
+  const parts = [
+    'host-client run',
+    `--control ${quoteArg(ctrl)}`,
+    `--node ${quoteArg(node.node_id)}`,
+  ]
+  if (node.is_private) {
+    const tok = currentUser.value?.enroll_token || '<你的EnrollToken>'
+    parts.push(`--token ${quoteArg(tok)}`)
+  }
+  switch (clientMode.value) {
+    case 'game_dst':
+      parts.push('--game dst')
+      parts.push(`--cluster-dir ${quoteArg(clientDstClusterDir.value.trim() || '~/Documents/Klei/DoNotStarveTogether/Cluster_1')}`)
+      break
+    case 'game_custom': {
+      parts.push(`--game ${quoteArg(clientGameId.value.trim() || 'palworld')}`)
+      if (clientLocalPorts.value.trim()) {
+        parts.push(`--local-ports ${quoteArg(clientLocalPorts.value.trim())}`)
+      }
+      if (clientPublicPorts.value.trim()) {
+        parts.push(`--public-ports ${quoteArg(clientPublicPorts.value.trim())}`)
+      }
+      if (clientProto.value && clientProto.value !== 'udp') {
+        parts.push(`--proto ${quoteArg(clientProto.value)}`)
+      }
+      if (clientProcessNames.value.trim()) {
+        parts.push(`--process-names ${quoteArg(clientProcessNames.value.trim())}`)
+      }
+      break
+    }
+    case 'port_forward':
+      parts.push(`--forward ${quoteArg(clientForwardTarget.value.trim() || '127.0.0.1:2888')}`)
+      if (clientPublicPorts.value.trim()) {
+        parts.push(`--public-ports ${quoteArg(clientPublicPorts.value.trim())}`)
+      }
+      break
+    case 'socks5_gateway':
+      parts.push(`--socks5 ${quoteArg(clientSocksAddr.value.trim() || '127.0.0.1:10808')}`)
+      break
+  }
+  return parts.join(' \\\n  ')
+})
 
 const generatedRunCommand = computed(() => {
   const token = currentUser.value?.enroll_token || '<你的EnrollToken>'
@@ -140,6 +213,12 @@ const generatedRunCommand = computed(() => {
   if (cmdPrivate.value) {
     parts.push('--private')
   }
+  if (cmdAllowTCP.value) {
+    parts.push('--allow-tcp')
+  }
+  if (cmdAllowEgress.value) {
+    parts.push('--allow-egress')
+  }
   if (cmdCustomTemplates.value) {
     parts.push('--custom-templates-file /etc/dst-wg-relay/custom-games.json')
     if (cmdCustomNote.value.trim()) {
@@ -159,8 +238,25 @@ function quoteArg(v: string): string {
 
 async function copyText(text: string, label: string) {
   try {
-    await navigator.clipboard.writeText(text)
-    noticeMsg.value = `已复制${label}`
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text)
+      noticeMsg.value = `已复制${label}`
+      return
+    }
+  } catch {
+    // fallback below for HTTP (non-HTTPS) portal hosts
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    noticeMsg.value = ok ? `已复制${label}` : `请手动全选复制${label}`
   } catch {
     noticeMsg.value = `请手动全选复制${label}`
   }
@@ -561,12 +657,20 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
     <!-- 已登录用户展示个人 EnrollToken 与可折叠启动参数生成器 -->
     <section v-if="currentUser" class="info-banner">
       <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px">
-        <div>
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
           <strong>节点接入凭证（EnrollToken）：</strong>
           <span class="mono">{{ currentUser.enroll_token }}</span>
+          <button
+            v-if="currentUser.enroll_token"
+            class="btn"
+            style="padding: 3px 8px; font-size: 12px"
+            @click="copyText(currentUser.enroll_token, '节点凭证 EnrollToken')"
+          >
+            复制 Token
+          </button>
         </div>
         <div style="display: flex; gap: 8px">
-          <button class="btn" @click="copyText(generatedRunCommand, '节点启动命令')">复制命令</button>
+          <button class="btn" @click="copyText(generatedRunCommand, '节点启动命令')">复制节点命令</button>
           <button class="btn" @click="showCmdBuilder = !showCmdBuilder">
             {{ showCmdBuilder ? '收起接入命令与参数设置' : '展开接入命令与参数设置' }}
           </button>
@@ -577,7 +681,7 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
         <strong>安全组 / 防火墙放行提示：</strong>
         接入前请在云服务器安全组及系统防火墙（ufw/firewalld）放行入站端口：
         <span class="mono">51820/udp</span>（WireGuard 隧道）、
-        <span class="mono">{{ cmdPortStart || 20000 }}-{{ cmdPortEnd || 21000 }}/udp</span>（游戏公网端口池）、
+        <span class="mono">{{ cmdPortStart || 20000 }}-{{ cmdPortEnd || 21000 }}/{{ cmdAllowTCP ? 'udp+tcp' : 'udp' }}</span>（{{ cmdAllowTCP ? '游戏与TCP/Web公网端口池' : '游戏公网端口池' }}）、
         <span class="mono">18080/tcp</span>（或反向代理 <span class="mono">443/tcp</span>，用于延迟探测）；并保持默认出站放行。
       </div>
 
@@ -653,6 +757,14 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
             <input v-model="cmdPrivate" type="checkbox" />
             设为私有节点（--private，取消勾选即为公共节点）
           </label>
+          <label style="display: flex; align-items: center; gap: 6px; cursor: pointer" title="开启后允许客户端使用 --forward 暴露本地 Web/TCP 服务；建议搭配 --private 使用以控制安全合规风险">
+            <input v-model="cmdAllowTCP" type="checkbox" />
+            允许 TCP/Web 端口转发（--allow-tcp，默认关闭仅走游戏 UDP）
+          </label>
+          <label style="display: flex; align-items: center; gap: 6px; cursor: pointer" title="开启后允许客户端启用 --socks5 全流量出口代理（强烈建议搭配 --private 与限速使用）">
+            <input v-model="cmdAllowEgress" type="checkbox" />
+            允许 SOCKS5 全流量出口（--allow-egress，默认关闭仅走白名单）
+          </label>
           <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
             <input v-model="cmdCustomTemplates" type="checkbox" />
             开启自定义游戏/IP分流模板（--custom-templates-file）
@@ -721,9 +833,17 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
                 {{ node.online ? formatUserToRelay(node.node_id) : '离线' }}
               </td>
               <td>
-                <span :class="['badge', node.is_private ? 'badge-private' : 'badge-public']">
-                  {{ node.is_private ? '私有节点' : '公共节点' }}
-                </span>
+                <div style="display: flex; flex-wrap: wrap; gap: 4px">
+                  <span :class="['badge', node.is_private ? 'badge-private' : 'badge-public']">
+                    {{ node.is_private ? '私有节点' : '公共节点' }}
+                  </span>
+                  <span v-if="node.allow_tcp" class="badge badge-ok">
+                    支持TCP转发
+                  </span>
+                  <span v-if="node.allow_egress" class="badge badge-private">
+                    支持SOCKS5出口
+                  </span>
+                </div>
               </td>
               <td>
                 <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px">
@@ -775,7 +895,10 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
           </div>
           <div style="font-size: 13px; color: var(--muted); margin-bottom: 10px">{{ g.description }}</div>
           <div style="font-size: 12px; color: var(--muted)">
-            <div>默认端口数：{{ g.default_shard_count }}（最多 {{ g.max_shard_count }}）</div>
+            <div>
+              默认端口数：{{ g.default_shard_count }}（最多 {{ g.max_shard_count }}）·
+              模式：<strong>{{ g.require_port_align ? '自动对齐存档端口' : (g.default_ports?.length ? `免改配置改写 NAT (${g.default_ports.join(', ')})` : '通用/自适应') }}</strong>
+            </div>
             <div>放行域名后缀：<span class="mono">{{ g.allowed_domain_suffixes.join(', ') }}</span></div>
           </div>
         </div>
@@ -829,9 +952,23 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
                 <span :class="['badge', formatPortCheckState(selectedNode.reachability?.udp_port_ok, '未测').cls]">
                   UDP端口池: {{ formatPortCheckState(selectedNode.reachability?.udp_port_ok, '未测').label }}
                 </span>
+                <span
+                  v-if="selectedNode.allow_tcp"
+                  :class="['badge', formatPortCheckState(selectedNode.reachability?.tcp_port_ok, '待测').cls]"
+                >
+                  TCP转发池: {{ formatPortCheckState(selectedNode.reachability?.tcp_port_ok, '待测').label }}
+                </span>
                 <span :class="['badge', formatPortCheckState(selectedNode.reachability?.wg_handshake_ok, '待首房').cls]">
                   WG握手(51820/udp): {{ formatPortCheckState(selectedNode.reachability?.wg_handshake_ok, '待首房').label }}
                 </span>
+              </div>
+              <div style="margin-top: 6px; font-size: 12px">
+                端口转发策略：
+                <strong>{{ selectedNode.allow_tcp ? 'UDP + TCP 通用穿透 (--allow-tcp)' : '仅游戏 UDP（公共节点安全默认）' }}</strong>
+              </div>
+              <div style="margin-top: 2px; font-size: 12px">
+                出口网关策略：
+                <strong>{{ selectedNode.allow_egress ? '允许 SOCKS5 全流量出口 (--allow-egress)' : '仅游戏/模板白名单域名与 IP' }}</strong>
               </div>
             </div>
           </div>
@@ -897,8 +1034,11 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
             <span class="mono"> ({{ cg.id }})</span>
             <span v-if="cg.description"> — {{ cg.description }}</span>
             <div>
-              进程：<span class="mono">{{ (cg.process_names || []).join(', ') || '无' }}</span> ·
+              进程：<span class="mono">{{ (cg.process_names || []).join(', ') || '按端口自动匹配' }}</span> ·
               端口数：{{ cg.default_shard_count }}~{{ cg.max_shard_count }}
+              <template v-if="cg.default_ports?.length">
+                · 默认本地端口：<span class="mono">{{ cg.default_ports.join(', ') }}</span>
+              </template>
             </div>
             <div v-if="cg.allowed_domain_suffixes?.length">
               放行域名：<span class="mono">{{ cg.allowed_domain_suffixes.join(', ') }}</span>
@@ -907,6 +1047,95 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
               放行固定 IP/网段：<span class="mono">{{ cg.allowed_cidrs.join(', ') }}</span>
             </div>
           </div>
+        </div>
+
+        <!-- 针对该节点一键生成并复制 host-client 启动命令 -->
+        <div style="margin-bottom: 16px; border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 8px; padding: 12px; background: rgba(12, 74, 110, 0.22)">
+          <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px">
+            <strong style="font-size: 13px">连接此节点的客户端命令（host-client 一键复制）</strong>
+            <button class="btn btn-primary" @click="copyText(generatedClientCommand, '客户端启动命令')">
+              复制客户端命令
+            </button>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px">
+            <button :class="['btn', clientMode === 'game_dst' ? 'btn-active' : '']" @click="clientMode = 'game_dst'">
+              饥荒开服 (自动对齐)
+            </button>
+            <button :class="['btn', clientMode === 'game_custom' ? 'btn-active' : '']" @click="clientMode = 'game_custom'">
+              其他/自定义游戏 (免改NAT)
+            </button>
+            <button :class="['btn', clientMode === 'port_forward' ? 'btn-active' : '']" @click="clientMode = 'port_forward'">
+              Web/端口映射 (--forward)
+            </button>
+            <button :class="['btn', clientMode === 'socks5_gateway' ? 'btn-active' : '']" @click="clientMode = 'socks5_gateway'">
+              SOCKS5 出口代理 (--socks5)
+            </button>
+          </div>
+
+          <div v-if="clientMode === 'game_dst'" class="form-grid" style="margin-bottom: 8px">
+            <label class="form-label" style="grid-column: 1 / -1">
+              <span>饥荒 Cluster 存档路径 (--cluster-dir)</span>
+              <input v-model="clientDstClusterDir" class="input" placeholder="如 C:\Users\你\Documents\Klei\DoNotStarveTogether\Cluster_1" />
+            </label>
+          </div>
+
+          <div v-else-if="clientMode === 'game_custom'" class="form-grid" style="margin-bottom: 8px">
+            <label class="form-label">
+              <span>游戏模板 ID (--game)</span>
+              <select v-model="clientGameId" class="input">
+                <option v-for="g in selectedNodeAvailableGames" :key="g.id" :value="g.id">
+                  {{ g.name }} ({{ g.id }})
+                </option>
+              </select>
+            </label>
+            <label class="form-label">
+              <span>本地监听端口 (--local-ports)</span>
+              <input v-model="clientLocalPorts" class="input" placeholder="如 8211 或 25565" />
+            </label>
+            <label class="form-label">
+              <span>指定公网端口 (--public-ports，可选)</span>
+              <input v-model="clientPublicPorts" class="input" :placeholder="`留空自动分配（范围 ${selectedNode.port_range_start}-${selectedNode.port_range_end}）`" />
+            </label>
+            <label class="form-label">
+              <span>协议 (--proto)</span>
+              <select v-model="clientProto" class="input">
+                <option value="udp">udp</option>
+                <option value="tcp">tcp (需节点开 --allow-tcp)</option>
+                <option value="both">both (需节点开 --allow-tcp)</option>
+              </select>
+            </label>
+            <label class="form-label" style="grid-column: 1 / -1">
+              <span>自定义游戏进程名 (--process-names，可选)</span>
+              <input v-model="clientProcessNames" class="input" placeholder="如 java.exe 或 MyGameServer.exe（留空则按模板或本地端口）" />
+            </label>
+          </div>
+
+          <div v-else-if="clientMode === 'port_forward'" class="form-grid" style="margin-bottom: 8px">
+            <label class="form-label">
+              <span>本地映射目标 (--forward)</span>
+              <input v-model="clientForwardTarget" class="input" placeholder="127.0.0.1:2888 或 udp:127.0.0.1:7777" />
+            </label>
+            <label class="form-label">
+              <span>指定公网端口 (--public-ports，可选)</span>
+              <input v-model="clientPublicPorts" class="input" :placeholder="`留空自动分配（范围 ${selectedNode.port_range_start}-${selectedNode.port_range_end}）`" />
+            </label>
+          </div>
+
+          <div v-else-if="clientMode === 'socks5_gateway'" class="form-grid" style="margin-bottom: 8px">
+            <label class="form-label">
+              <span>本地 SOCKS5 监听地址 (--socks5)</span>
+              <input v-model="clientSocksAddr" class="input" placeholder="127.0.0.1:10808" />
+            </label>
+          </div>
+
+          <div v-if="(clientMode === 'port_forward' && !clientForwardTarget.trim().toLowerCase().startsWith('udp:') && !selectedNode.allow_tcp) || (clientMode === 'game_custom' && (clientProto === 'tcp' || clientProto === 'both') && !selectedNode.allow_tcp)" style="font-size: 12px; color: #fcd34d; margin-bottom: 6px">
+            注意：当前节点未开启 <span class="mono">--allow-tcp</span>，TCP 映射申请将被控制面拒绝（若仅穿透 UDP 请加 <span class="mono">udp:</span> 前缀）。
+          </div>
+          <div v-if="clientMode === 'socks5_gateway' && !selectedNode.allow_egress" style="font-size: 12px; color: #fcd34d; margin-bottom: 6px">
+            注意：当前节点未开启 <span class="mono">--allow-egress</span>，SOCKS5 出口网关申请将被控制面拒绝。
+          </div>
+
+          <pre class="code-block" style="margin-top: 6px">{{ generatedClientCommand }}</pre>
         </div>
 
         <!-- 挂载在该节点下的活跃房间 -->
@@ -932,8 +1161,31 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
                 <tr v-for="t in selectedNodeTunnels" :key="t.id">
                   <td class="mono">{{ t.id }}</td>
                   <td>{{ t.user_id }}</td>
-                  <td>{{ t.game_id }}</td>
-                  <td class="mono">{{ t.node_public_ip }}:[{{ t.ports.join(', ') }}]</td>
+                  <td>
+                    {{
+                      t.mode === 'port_forward'
+                        ? '端口转发 (port_forward)'
+                        : t.mode === 'socks5_gateway'
+                          ? 'SOCKS5 出口网关'
+                          : t.game_id
+                    }}
+                  </td>
+                  <td class="mono">
+                    <template v-if="t.mode === 'socks5_gateway'">
+                      全流量出口（不占公网端口）
+                    </template>
+                    <template v-else>
+                      {{ t.node_public_ip }}:[{{
+                        t.ports
+                          .map((p, idx) =>
+                            t.port_protocols && t.port_protocols[idx] && t.port_protocols[idx] !== 'udp'
+                              ? `${p}/${t.port_protocols[idx]}`
+                              : `${p}`
+                          )
+                          .join(', ')
+                      }}]
+                    </template>
+                  </td>
                   <td class="mono">
                     {{ typeof t.relay_to_host_ms === 'number' ? `${t.relay_to_host_ms} ms` : '待探测' }}
                   </td>

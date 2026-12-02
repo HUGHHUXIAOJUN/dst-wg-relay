@@ -576,7 +576,7 @@ func TestReachabilitySummaryAndNodeTokenTunnelKick(t *testing.T) {
 	// External probe sets TCP & UDP true -> ok.
 	tTrue := true
 	fFalse := false
-	if err := svc.UpdateNodeReachability("n-reach", "inst_reach", &tTrue, &tTrue, now.Add(time.Second)); err != nil {
+	if err := svc.UpdateNodeReachability("n-reach", "inst_reach", &tTrue, &tTrue, nil, now.Add(time.Second)); err != nil {
 		t.Fatalf("UpdateNodeReachability: %v", err)
 	}
 	// If WG handshake fails/stalls on heartbeat -> status degrades to warning.
@@ -713,5 +713,213 @@ func TestAllocatorEventSinkLifecycle(t *testing.T) {
 	}
 	if len(got) != 5 || got[4].Type != EventNodeRevoked {
 		t.Fatalf("expected EventNodeRevoked, got %+v", got)
+	}
+}
+
+func TestPortForwardModeAndAllowTCPGating(t *testing.T) {
+	st, _ := store.NewJSONStore("")
+	svc := New(st, DefaultConfig())
+	now := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+
+	kpUDP, _ := wgkey.GenerateKeyPair()
+	if _, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID: "n-udp-only", InstanceID: "inst_u", Name: "UDP Only", Region: "HK",
+		PublicIP: "1.95.127.11", WGPort: 51820, WGPublicKey: kpUDP.PublicKey,
+		TunnelCIDR: "10.66.0.0/24", PortRangeStart: 20000, PortRangeEnd: 20010, MaxTunnels: 5,
+		AllowTCP: false,
+	}, adminCreds("inst_u"), now); err != nil {
+		t.Fatal(err)
+	}
+
+	kpBoth, _ := wgkey.GenerateKeyPair()
+	if _, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID: "n-tcp-ok", InstanceID: "inst_t", Name: "TCP+UDP", Region: "HK",
+		PublicIP: "1.95.127.12", WGPort: 51820, WGPublicKey: kpBoth.PublicKey,
+		TunnelCIDR: "10.67.0.0/24", PortRangeStart: 21000, PortRangeEnd: 21010, MaxTunnels: 5,
+		AllowTCP: true,
+	}, adminCreds("inst_t"), now); err != nil {
+		t.Fatal(err)
+	}
+
+	cKP, _ := wgkey.GenerateKeyPair()
+	// Requesting TCP on a node without AllowTCP must be rejected cleanly.
+	if _, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "n-udp-only", Mode: proto.TunnelModePortForward,
+		ShardCount: 1, Protocols: []string{"tcp"}, ClientPublicKey: cKP.PublicKey,
+	}, auth.Actor{}, "9.9.9.9", now); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument when AllowTCP=false, got %v", err)
+	}
+
+	// UDP port_forward on UDP-only node works.
+	udpLease, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "n-udp-only", Mode: proto.TunnelModePortForward,
+		ShardCount: 1, Protocols: []string{"udp"}, ClientPublicKey: cKP.PublicKey, SessionKey: "udp-svc",
+	}, auth.Actor{}, "9.9.9.9", now)
+	if err != nil {
+		t.Fatalf("expected UDP port_forward to succeed: %v", err)
+	}
+	if udpLease.Tunnel.Mode != proto.TunnelModePortForward || len(udpLease.Tunnel.PortProtocols) != 1 || udpLease.Tunnel.PortProtocols[0] != "udp" {
+		t.Fatalf("unexpected udp port_forward lease: %+v", udpLease.Tunnel)
+	}
+
+	// Mixed TCP + BOTH port_forward on AllowTCP node works & supports reconnect or protocol-change replacement.
+	mixLease, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "n-tcp-ok", Mode: proto.TunnelModePortForward,
+		ShardCount: 2, Protocols: []string{"tcp", "both"}, ClientPublicKey: cKP.PublicKey, SessionKey: "web-and-api",
+	}, auth.Actor{}, "9.9.9.9", now)
+	if err != nil {
+		t.Fatalf("expected mixed port_forward to succeed: %v", err)
+	}
+	if len(mixLease.Tunnel.Ports) != 2 || len(mixLease.Tunnel.PortProtocols) != 2 ||
+		mixLease.Tunnel.PortProtocols[0] != "tcp" || mixLease.Tunnel.PortProtocols[1] != "both" {
+		t.Fatalf("unexpected mixed lease: %+v", mixLease.Tunnel)
+	}
+
+	// Reconnecting with the same protocol slice reuses the same tunnel ID & ports.
+	reconn, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "n-tcp-ok", Mode: proto.TunnelModePortForward,
+		ShardCount: 2, Protocols: []string{"tcp", "both"}, ClientPublicKey: cKP.PublicKey, SessionKey: "web-and-api",
+	}, auth.Actor{}, "9.9.9.9", now.Add(time.Second))
+	if err != nil || reconn.Tunnel.ID != mixLease.Tunnel.ID {
+		t.Fatalf("expected idempotent reconnect reuse, got id=%s want=%s err=%v", reconn.Tunnel.ID, mixLease.Tunnel.ID, err)
+	}
+
+	// Changing protocols on the same session key allocates a fresh lease cleanly.
+	replaced, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "n-tcp-ok", Mode: proto.TunnelModePortForward,
+		ShardCount: 2, Protocols: []string{"both", "tcp"}, ClientPublicKey: cKP.PublicKey, SessionKey: "web-and-api",
+	}, auth.Actor{}, "9.9.9.9", now.Add(2*time.Second))
+	if err != nil || replaced.Tunnel.ID == mixLease.Tunnel.ID {
+		t.Fatalf("expected protocol change to replace lease, got same id=%s err=%v", replaced.Tunnel.ID, err)
+	}
+}
+
+func TestPreferredPortsAndCustomGameNodeConstraints(t *testing.T) {
+	st, _ := store.NewJSONStore("")
+	svc := New(st, DefaultConfig())
+	now := time.Date(2026, 12, 2, 13, 0, 0, 0, time.UTC)
+
+	kp1, _ := wgkey.GenerateKeyPair()
+	if _, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID: "n-plain", InstanceID: "inst_p", Name: "Plain Node", Region: "HK",
+		PublicIP: "1.95.127.20", WGPort: 20050, WGPublicKey: kp1.PublicKey,
+		TunnelCIDR: "10.66.0.0/24", PortRangeStart: 20000, PortRangeEnd: 20100, MaxTunnels: 10,
+		UDPProbePort: 20100, AllowTCP: false,
+	}, adminCreds("inst_p"), now); err != nil {
+		t.Fatal(err)
+	}
+
+	kp2, _ := wgkey.GenerateKeyPair()
+	if _, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID: "n-custom", InstanceID: "inst_c", Name: "Custom Game Node", Region: "HK",
+		PublicIP: "1.95.127.21", WGPort: 51820, WGPublicKey: kp2.PublicKey,
+		TunnelCIDR: "10.67.0.0/24", PortRangeStart: 20000, PortRangeEnd: 20100, MaxTunnels: 10,
+		UDPProbePort: 20100, AllowTCP: true,
+		CustomGames: []gamespec.Spec{{
+			ID:                    "mc",
+			Name:                  "Minecraft Java",
+			DefaultPorts:          []uint16{25565},
+			Protocol:              "tcp",
+			AllowedDomainSuffixes: []string{".mojang.com"},
+		}},
+	}, adminCreds("inst_c"), now); err != nil {
+		t.Fatal(err)
+	}
+
+	c1KP, _ := wgkey.GenerateKeyPair()
+	c2KP, _ := wgkey.GenerateKeyPair()
+
+	// 1. Custom game ID "mc" rejected on node that hasn't configured/enabled it.
+	if _, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "n-plain", GameID: "mc", ClientPublicKey: c1KP.PublicKey,
+	}, auth.Actor{}, "9.9.9.1", now); !errors.Is(err, ErrUnsupportedGame) {
+		t.Fatalf("expected ErrUnsupportedGame on n-plain, got %v", err)
+	}
+
+	// 2. Out-of-range / probe-port / WGPort preferred ports are rejected on n-plain.
+	for _, badPort := range []uint16{80, 20100, 20050} {
+		if _, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+			UserID: "u1", NodeID: "n-plain", GameID: "palworld",
+			PreferredPorts: []uint16{badPort}, ClientPublicKey: c1KP.PublicKey,
+		}, auth.Actor{}, "9.9.9.1", now); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("expected ErrInvalidArgument for preferred port %d, got %v", badPort, err)
+		}
+	}
+
+	// 3. Preferred port succeeds on n-custom & returns node-defined custom game spec.
+	alloc1, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "n-custom", GameID: "mc",
+		PreferredPorts: []uint16{20025}, ClientPublicKey: c1KP.PublicKey,
+	}, auth.Actor{}, "9.9.9.1", now)
+	if err != nil {
+		t.Fatalf("AllocateTunnel mc preferred port failed: %v", err)
+	}
+	if len(alloc1.Tunnel.Ports) != 1 || alloc1.Tunnel.Ports[0] != 20025 ||
+		len(alloc1.GameSpec.DefaultPorts) != 1 || alloc1.GameSpec.DefaultPorts[0] != 25565 {
+		t.Fatalf("unexpected custom game lease/spec: %+v / %+v", alloc1.Tunnel, alloc1.GameSpec)
+	}
+
+	// 4. Another client requesting already-occupied preferred port 20025 receives ErrPortConflict.
+	if _, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u2", NodeID: "n-custom", GameID: "mc",
+		PreferredPorts: []uint16{20025}, ClientPublicKey: c2KP.PublicKey,
+	}, auth.Actor{}, "9.9.9.2", now); !errors.Is(err, ErrPortConflict) {
+		t.Fatalf("expected ErrPortConflict for occupied preferred port 20025, got %v", err)
+	}
+
+	// 5. Same client switching preferred port replaces old lease with new port cleanly.
+	allocSwitched, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "n-custom", GameID: "mc",
+		PreferredPorts: []uint16{20026}, ClientPublicKey: c1KP.PublicKey,
+	}, auth.Actor{}, "9.9.9.1", now.Add(time.Second))
+	if err != nil || len(allocSwitched.Tunnel.Ports) != 1 || allocSwitched.Tunnel.Ports[0] != 20026 {
+		t.Fatalf("expected preferred port switch to 20026, got %+v err=%v", allocSwitched.Tunnel, err)
+	}
+}
+
+func TestSocks5EgressGatewayGatingAndZeroPorts(t *testing.T) {
+	st, _ := store.NewJSONStore("")
+	svc := New(st, DefaultConfig())
+	now := time.Date(2026, 12, 2, 13, 30, 0, 0, time.UTC)
+
+	kpNo, _ := wgkey.GenerateKeyPair()
+	if _, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID: "n-no-egress", InstanceID: "inst_ne", Name: "Game Only", Region: "HK",
+		PublicIP: "1.95.127.30", WGPort: 51820, WGPublicKey: kpNo.PublicKey,
+		TunnelCIDR: "10.66.0.0/24", PortRangeStart: 20000, PortRangeEnd: 20010, MaxTunnels: 5,
+		AllowEgress: false,
+	}, adminCreds("inst_ne"), now); err != nil {
+		t.Fatal(err)
+	}
+
+	kpYes, _ := wgkey.GenerateKeyPair()
+	if _, err := svc.RegisterNode(proto.NodeRegisterRequest{
+		NodeID: "n-egress", InstanceID: "inst_ye", Name: "Private Egress", Region: "HK",
+		PublicIP: "1.95.127.31", WGPort: 51820, WGPublicKey: kpYes.PublicKey,
+		TunnelCIDR: "10.67.0.0/24", PortRangeStart: 20000, PortRangeEnd: 20010, MaxTunnels: 5,
+		AllowEgress: true, IsPrivate: true,
+	}, adminCreds("inst_ye"), now); err != nil {
+		t.Fatal(err)
+	}
+
+	cKP, _ := wgkey.GenerateKeyPair()
+	// Egress mode rejected when node AllowEgress=false.
+	if _, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "n-no-egress", Mode: proto.TunnelModeSocks5Gateway,
+		ClientPublicKey: cKP.PublicKey,
+	}, auth.Actor{}, "9.9.9.9", now); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument when AllowEgress=false, got %v", err)
+	}
+
+	// Egress mode allowed when node AllowEgress=true, allocating WG IP without consuming any DNAT public ports.
+	res, err := svc.AllocateTunnel(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "n-egress", Mode: "socks5", SessionKey: "socks5:127.0.0.1:10808",
+		ClientPublicKey: cKP.PublicKey,
+	}, adminCreds("inst_ye").Actor, "9.9.9.9", now)
+	if err != nil {
+		t.Fatalf("expected socks5 egress tunnel allocation to succeed: %v", err)
+	}
+	if res.Tunnel.Mode != proto.TunnelModeSocks5Gateway || len(res.Tunnel.Ports) != 0 || res.Tunnel.ClientWGIP == "" {
+		t.Fatalf("unexpected socks5_gateway lease: %+v", res.Tunnel)
 	}
 }

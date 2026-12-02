@@ -104,20 +104,20 @@
 > ✅ **CI 验证说明**：基线与后续迭代通过 GitHub Actions（[ci.yml](../.github/workflows/ci.yml)）的 `go vet`、`go test -v -race ./...` 及 Linux `amd64/arm64`、Windows `amd64` 交叉编译与打包校验；`web/portal` 同时在本地与 CI 均通过构建校验。
 
 已完成模块：
-- [x] **共享协议、gRPC 推送与基础工具** (`internal/pkg/wgkey`, `internal/pkg/gamespec`, `internal/pkg/proto`, `internal/pkg/pushrpc`, `internal/pkg/identity`, `internal/pkg/svcctl`)：Curve25519 密钥对生成与本地持久化、可扩展游戏模板、统一 DTO、gRPC Server-Streaming 主动推送通道、systemd/Windows 自启与状态控制。
+- [x] **共享协议、gRPC 推送与基础工具** (`internal/pkg/wgkey`, `internal/pkg/gamespec`, `internal/pkg/proto`, `internal/pkg/pushrpc`, `internal/pkg/identity`, `internal/pkg/svcctl`)：Curve25519 密钥对生成与本地持久化、可扩展游戏模板（支持 `default_ports` 与 `require_port_align`）、统一 DTO（含 `preferred_ports` 指定公网端口冲突校验）、gRPC Server-Streaming 主动推送通道、systemd/Windows 自启与状态控制。
 - [x] **控制面服务端** (`cmd/control-server`, `internal/control/*`)：SQLite WAL 持久化（兼容旧 JSON 自动迁移、`schema.sql` 全表定义）、PBKDF2 账号注册登录与 3 次错误锁定 1 小时保护、同节点冲突与私密权限校验、连续端口块与 `exclude_ports` 避让分配、外网安全组 TCP/UDP 可达性探活、HTTP/2 h2c 单端口复用 gRPC 主动推送、完整 REST API 与 Portal 托管。
 - [x] **中转节点守护进程** (`cmd/relay-agent`, `internal/relay/*`)：
   - `wg`：内核态 WireGuard `wg` 命令驱动 + `DryRun` 模拟驱动。
-  - `nft`：原子 `nft -f -` 脚本生成（Map DNAT + SNAT + DNS/静态 Egress 白名单 + `peer_udp_egress/ingress_limit` 单 Peer 宽松 UDP Flood PPS 限速）+ `DryRun` 驱动。
-  - `dnsproxy`：纯 Go UDP DNS 代理，实现白名单后缀过滤、DNS 线协议解析与 A/AAAA 结果提取回调。
-  - `probe`：`HostProber` 隧道探活 + `/ping` HTTP 测速限流端点 + UDP 安全组回显探针（[LATENCY.md](LATENCY.md)）。
+  - `nft`：原子 `nft -f -` 脚本生成（UDP `@port_to_peer` + 可选 `--allow-tcp` `@tcp_port_to_peer` + 可选 `--allow-egress` 全流量受控出口并硬性屏蔽内网/云元数据 CIDR + SNAT + DNS/静态 Egress 白名单 + `peer_udp_egress/ingress_limit` 与 `peer_tcp_syn_limit` 防洪限速）+ `DryRun` 驱动。
+  - `dnsproxy`：纯 Go UDP DNS 代理，实现白名单后缀过滤（`--allow-egress` 时放开通用域名解析）、DNS 线协议解析与 A/AAAA 结果提取回调。
+  - `probe`：`HostProber` 隧道探活 + `/ping` HTTP 测速限流端点 + UDP/TCP 安全组回显探针（[LATENCY.md](LATENCY.md)）。
   - `qos` & `traffic`：`tc` 单 IP 限速 + `vnstat/proc` 月流量配额监控与远程重置。
   - `agent`：多实例 `--instance` 隔离、注册/心跳/gRPC 推送秒级对账、僵尸握手清理、CLI `release` / `kick` 指令。
-- [x] **客户端核心与饥荒适配器** (`cmd/host-client`, `internal/client/*`)：
-  - `game/dst`：完整的饥荒存档扫描、`cluster.ini` / `server.ini` 解析、`server_port` 预探测避让对齐与退出还原。
-  - `divert`：IPv4/TCP/UDP 包改写、RFC1624 增量校验和、内网旁路、Windows `WinDivert`（`FLOW`+`SOCKET`+`NETWORK`）进程级分流与内存 ICMP Echo 回复。
-  - `tunnel`：`wireguard-go` 用户态内存 TUN 引擎 + `DryRunEngine`。
-- [x] **Web 控制台** (`web/portal`)：Vue 3 + TypeScript + Vite 界面，支持登录/注册/防爆破提示、极简节点列表、安全组可达性检测展示、节点接入放行文本提示、节点详情/流量监控/房间管理与命令生成器。
+- [x] **客户端核心与双数据面引擎** (`cmd/host-client`, `internal/client/*`)：
+  - `game/dst`：完整的饥荒存档扫描、`cluster.ini` / `server.ini` 解析、`server_port` 预探测避让对齐与退出还原（作为饥荒默认行为）。
+  - `divert`：IPv4/TCP/UDP 包与端口双向 NAT 改写（`LocalPorts ↔ ServerPorts`）、RFC1624 增量校验和、内网旁路、Windows `WinDivert`（`FLOW`+`SOCKET`+`NETWORK`）进程/端口分流与内存 ICMP Echo 回复；客户端支持 `--local-ports`、`--public-ports`、`--proto`、`--process-names` 自定义覆盖（严格受节点模板、`--allow-tcp` 与公网端口占用校验约束）。
+  - `tunnel`：`wireguard-go` + `WinDivert` 游戏进程引擎、`wireguard-go/tun/netstack` 纯用户态 TCP+UDP 本地端口转发引擎（`ForwardEngine`）、`wireguard-go/tun/netstack` RFC 1928 SOCKS5 全流量出口代理引擎（`Socks5Engine`，支持 TCP CONNECT + UDP ASSOCIATE + 隧道内 DNS 解析 + SSRF 内网屏蔽）与 `DryRunEngine`。
+- [x] **Web 控制台** (`web/portal`)：Vue 3 + TypeScript + Vite 界面，支持登录/注册/防爆破提示、极简节点列表（含 `--allow-tcp` / `--allow-egress` 能力标签）、安全组可达性检测展示（含 TCP 转发池探测）、节点接入放行文本提示、节点详情/流量监控/房间管理、`relay-agent` 命令生成复制及节点详情内 `host-client` 一键启动命令生成复制。
 - [x] **部署基线与 CI** (`deploy/`, `.github/workflows/ci.yml`)。
 
 ---
@@ -126,11 +126,10 @@
 
 ### Milestone 1：实机编译与中转/客户端验证
 1. 在装有 Go 1.25+ 的电脑上执行 `go test -v -race ./...`，或在 GitHub Actions Artifacts 直接下载编译好的二进制与前端包。
-2. 找一台测试用 Linux 云服务器（Ubuntu 22.04/24.04 或 Debian 12），放行 `51820/udp`、`20000-21000/udp`、`18080/tcp`，运行 `deploy/relay-init/setup-relay.sh` 初始化 `wg0` 与内核参数，启动真实模式（去掉 `--dry-run`）的 `relay-agent` 与 `control-server`。
-3. 分别用 Linux 测试机（`deploy/client-linux/run-dst-in-netns.sh`）与 Windows 家宽主机（`host-client.exe` 同目录放置签名版 `WinDivert.dll` + `WinDivert64.sys`，管理员权限运行）实测 DST 双世界挂载：确认官方大厅显示公益服 IP、路人零安装进服、下洞穴切换、晚高峰丢包重连与端口还原。
+2. 找一台测试用 Linux 云服务器（Ubuntu 22.04/24.04 或 Debian 12），放行 `51820/udp`、`20000-21000/udp`（若启用 `--allow-tcp` 则同时放行 TCP）、`18080/tcp`，运行 `deploy/relay-init/setup-relay.sh` 初始化 `wg0` 与内核参数，启动真实模式（去掉 `--dry-run`）的 `relay-agent` 与 `control-server`。
+3. 分别用 Linux 测试机（`deploy/client-linux/run-dst-in-netns.sh`）与 Windows 家宽主机（`host-client.exe` 同目录放置签名版 `WinDivert.dll` + `WinDivert64.sys`，管理员权限运行）实测 DST 双世界挂载：确认官方大厅显示公益服 IP、路人零安装进服、下洞穴切换、晚高峰丢包重连与端口还原；并可用 `relay-agent --allow-tcp` + `host-client --forward 127.0.0.1:2888` 实测纯用户态 Web 服务公网访问。
 
-### Milestone 2：游戏适配拓展与高级体验打磨
+### Milestone 2：生态打磨与高可用扩展
 1. **Steam 运行域名补齐**：抓包核实各区 Steam CM / SDR 运行域名并按需扩充 `gamespec` 或节点自定义模板。
-2. **可选 TCP / 任意本地端口转发模式（Web / 非游戏服务穿透）**：目前 `nft.go` 仅对游戏端口做 UDP DNAT 且要求“公网端口 == 本地端口”；如需支持把本机 `localhost:2888` Web 服务直接暴露公网，可后续为 `nft.go` 增加 `@tcp_port_to_peer` 并为 `host-client` 补充用户态本地端口转发。
-3. **客户端打包升级（Wails v2）**：将 `cmd/host-client` 封装为带 UAC 提权清单或 Windows 服务化的桌面应用，降低普通开服用户使用门槛与杀软误报风险。
-4. **控制面高可用（PostgreSQL）**：当前已具备 SQLite WAL 单机高性能持久化；未来若需控制面多机集群部署，可沿 `schema.sql` 迁移至 PostgreSQL（`pgx`）。
+2. **客户端打包升级（Wails v2）**：将 `cmd/host-client` 封装为带 UAC 提权清单或 Windows 服务化的桌面应用，降低普通开服用户使用门槛与杀软误报风险。
+3. **控制面高可用（PostgreSQL）**：当前已具备 SQLite WAL 单机高性能持久化；未来若需控制面多机集群部署，可沿 `schema.sql` 迁移至 PostgreSQL（`pgx`）。

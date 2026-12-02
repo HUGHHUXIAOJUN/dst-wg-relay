@@ -29,6 +29,7 @@ type RouterConfig struct {
 	ServerWGIP      netip.Addr
 	MatchDomain     func(string) bool
 	ServerPorts     []uint16
+	LocalPorts      []uint16 // Optional local fixed ports paired 1:1 with ServerPorts for Port-Rewrite NAT
 	MaxTCPMSS       uint16
 	DefaultLocalIP  netip.Addr
 	DefaultIfIdx    uint32
@@ -56,8 +57,10 @@ type tunnelNATEntry struct {
 // Router maintains pure-Go process/socket NAT tables and rewrites IPv4 packets
 // moving between a platform packet interceptor (e.g. WinDivert) and WireGuard.
 type Router struct {
-	cfg         RouterConfig
-	serverPorts map[uint16]struct{}
+	cfg           RouterConfig
+	matchPorts    map[uint16]struct{}
+	localToPublic map[uint16]uint16
+	publicToLocal map[uint16]uint16
 
 	mu           sync.RWMutex
 	targetPIDs   map[uint32]struct{}
@@ -73,20 +76,41 @@ func NewRouter(cfg RouterConfig) *Router {
 	if cfg.MaxTCPMSS == 0 {
 		cfg.MaxTCPMSS = 1360
 	}
-	sp := make(map[uint16]struct{}, len(cfg.ServerPorts))
-	for _, p := range cfg.ServerPorts {
-		if p > 0 {
-			sp[p] = struct{}{}
+	matchPorts := make(map[uint16]struct{}, max(len(cfg.ServerPorts), len(cfg.LocalPorts)))
+	localToPublic := make(map[uint16]uint16)
+	publicToLocal := make(map[uint16]uint16)
+
+	for i, pub := range cfg.ServerPorts {
+		var loc uint16
+		if i < len(cfg.LocalPorts) && cfg.LocalPorts[i] > 0 {
+			loc = cfg.LocalPorts[i]
+		}
+		if loc > 0 {
+			matchPorts[loc] = struct{}{}
+			if pub > 0 && loc != pub {
+				localToPublic[loc] = pub
+				publicToLocal[pub] = loc
+			}
+		} else if pub > 0 {
+			matchPorts[pub] = struct{}{}
 		}
 	}
+	for i := len(cfg.ServerPorts); i < len(cfg.LocalPorts); i++ {
+		if cfg.LocalPorts[i] > 0 {
+			matchPorts[cfg.LocalPorts[i]] = struct{}{}
+		}
+	}
+
 	return &Router{
-		cfg:          cfg,
-		serverPorts:  sp,
-		targetPIDs:   make(map[uint32]struct{}),
-		boundSockets: make(map[socketKey]uint32),
-		flows:        make(map[PacketTuple]uint32),
-		dnsNAT:       make(map[uint16]dnsNATEntry),
-		tunnelNAT:    make(map[socketKey]tunnelNATEntry),
+		cfg:           cfg,
+		matchPorts:    matchPorts,
+		localToPublic: localToPublic,
+		publicToLocal: publicToLocal,
+		targetPIDs:    make(map[uint32]struct{}),
+		boundSockets:  make(map[socketKey]uint32),
+		flows:         make(map[PacketTuple]uint32),
+		dnsNAT:        make(map[uint16]dnsNATEntry),
+		tunnelNAT:     make(map[socketKey]tunnelNATEntry),
 		defaultRoute: PacketRoute{
 			TargetIP: cfg.DefaultLocalIP,
 			IfIdx:    cfg.DefaultIfIdx,
@@ -208,6 +232,11 @@ func (r *Router) HandleOutbound(pkt []byte, ifIdx, subIfIdx uint32, now time.Tim
 	if err := RewriteIPv4Addrs(pkt, &r.cfg.ClientWGIP, nil); err != nil {
 		return ActionPass, false
 	}
+	if wireSrcPort := r.localToPublic[tuple.SrcPort]; wireSrcPort > 0 {
+		if err := RewriteTransportPorts(pkt, wireSrcPort, 0); err != nil {
+			return ActionPass, false
+		}
+	}
 	if tuple.Proto == ProtoTCP && r.cfg.MaxTCPMSS > 0 {
 		ClampTCPMSS(pkt, r.cfg.MaxTCPMSS)
 	}
@@ -215,7 +244,7 @@ func (r *Router) HandleOutbound(pkt []byte, ifIdx, subIfIdx uint32, now time.Tim
 }
 
 // HandleInbound rewrites an inbound IPv4 packet arriving from the WireGuard tunnel
-// back to the host's local NIC IP so the local socket receives it cleanly.
+// back to the host's local NIC IP (and local listening port when Port-Rewrite NAT is active).
 func (r *Router) HandleInbound(pkt []byte) (route PacketRoute, isDNSReply bool, ok bool) {
 	tuple, err := InspectIPv4Tuple(pkt)
 	if err != nil || tuple.DstIP != r.cfg.ClientWGIP {
@@ -239,7 +268,13 @@ func (r *Router) HandleInbound(pkt []byte) (route PacketRoute, isDNSReply bool, 
 		}, true, true
 	}
 
-	key := socketKey{Proto: tuple.Proto, Port: tuple.DstPort}
+	localDstPort := r.publicToLocal[tuple.DstPort]
+	lookupPort := tuple.DstPort
+	if localDstPort > 0 {
+		lookupPort = localDstPort
+	}
+
+	key := socketKey{Proto: tuple.Proto, Port: lookupPort}
 	r.mu.RLock()
 	if entry, found := r.tunnelNAT[key]; found {
 		route = entry.route
@@ -254,12 +289,17 @@ func (r *Router) HandleInbound(pkt []byte) (route PacketRoute, isDNSReply bool, 
 	if err := RewriteIPv4Addrs(pkt, nil, &route.TargetIP); err != nil {
 		return PacketRoute{}, false, false
 	}
+	if localDstPort > 0 && localDstPort != tuple.DstPort {
+		if err := RewriteTransportPorts(pkt, 0, localDstPort); err != nil {
+			return PacketRoute{}, false, false
+		}
+	}
 	return route, false, true
 }
 
 func (r *Router) isTargetOutbound(tuple PacketTuple) bool {
-	if tuple.Proto == ProtoUDP {
-		if _, ok := r.serverPorts[tuple.SrcPort]; ok {
+	if tuple.Proto == ProtoUDP || tuple.Proto == ProtoTCP {
+		if _, ok := r.matchPorts[tuple.SrcPort]; ok {
 			return true
 		}
 	}
@@ -292,7 +332,7 @@ func (r *Router) pruneTunnelNATLocked(now time.Time) {
 	}
 	cutoff := now.Add(-10 * time.Minute)
 	for k, v := range r.tunnelNAT {
-		if _, keepPort := r.serverPorts[k.Port]; keepPort {
+		if _, keepPort := r.matchPorts[k.Port]; keepPort {
 			continue
 		}
 		if v.lastUsed.Before(cutoff) {

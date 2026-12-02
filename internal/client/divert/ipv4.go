@@ -148,6 +148,68 @@ func applyChecksumUpdate(pkt []byte, ihl int, proto uint8, oldAddr, newAddr [4]b
 	}
 }
 
+// RewriteTransportPorts replaces TCP/UDP source and/or destination ports in-place (when non-zero)
+// and incrementally updates L4 checksums.
+func RewriteTransportPorts(pkt []byte, newSrcPort, newDstPort uint16) error {
+	if len(pkt) < 20 || pkt[0]>>4 != 4 {
+		return errors.New("invalid ipv4 packet")
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl {
+		return errors.New("invalid ipv4 ihl")
+	}
+	proto := pkt[9]
+	switch proto {
+	case ProtoUDP:
+		if len(pkt) < ihl+8 {
+			return errors.New("packet shorter than udp header")
+		}
+	case ProtoTCP:
+		if len(pkt) < ihl+20 {
+			return errors.New("packet shorter than tcp header")
+		}
+	default:
+		return nil
+	}
+
+	if newSrcPort > 0 {
+		oldSrc := binary.BigEndian.Uint16(pkt[ihl : ihl+2])
+		if oldSrc != newSrcPort {
+			binary.BigEndian.PutUint16(pkt[ihl:ihl+2], newSrcPort)
+			updateL4Checksum16(pkt, ihl, proto, oldSrc, newSrcPort)
+		}
+	}
+	if newDstPort > 0 {
+		oldDst := binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4])
+		if oldDst != newDstPort {
+			binary.BigEndian.PutUint16(pkt[ihl+2:ihl+4], newDstPort)
+			updateL4Checksum16(pkt, ihl, proto, oldDst, newDstPort)
+		}
+	}
+	return nil
+}
+
+func updateL4Checksum16(pkt []byte, ihl int, proto uint8, oldWord, newWord uint16) {
+	switch proto {
+	case ProtoUDP:
+		if len(pkt) >= ihl+8 {
+			udpHC := binary.BigEndian.Uint16(pkt[ihl+6 : ihl+8])
+			if udpHC != 0 {
+				updated := adjustChecksum16(udpHC, oldWord, newWord)
+				if updated == 0 {
+					updated = 0xFFFF
+				}
+				binary.BigEndian.PutUint16(pkt[ihl+6:ihl+8], updated)
+			}
+		}
+	case ProtoTCP:
+		if len(pkt) >= ihl+18 {
+			tcpHC := binary.BigEndian.Uint16(pkt[ihl+16 : ihl+18])
+			binary.BigEndian.PutUint16(pkt[ihl+16:ihl+18], adjustChecksum16(tcpHC, oldWord, newWord))
+		}
+	}
+}
+
 // ExtractDNSQueryDomain extracts the queried domain from an IPv4 UDP DNS query packet.
 func ExtractDNSQueryDomain(pkt []byte) (string, bool) {
 	if len(pkt) < 20 || pkt[0]>>4 != 4 || pkt[9] != ProtoUDP {

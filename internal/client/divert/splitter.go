@@ -17,6 +17,7 @@ type SplitterOptions struct {
 	NodeWGPort   uint16
 	ProcessNames []string
 	ServerPorts  []uint16
+	LocalPorts   []uint16
 	MatchDomain  func(string) bool
 	Logger       *slog.Logger
 }

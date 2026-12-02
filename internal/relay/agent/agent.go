@@ -67,6 +67,8 @@ type RuntimeStatus struct {
 	NodeID                 string                  `json:"node_id"`
 	InstanceID             string                  `json:"instance_id"`
 	IsPrivate              bool                    `json:"is_private"`
+	AllowTCP               bool                    `json:"allow_tcp"`
+	AllowEgress            bool                    `json:"allow_egress"`
 	RateLimitMbps          int                     `json:"rate_limit_mbps"`
 	IdleTimeoutSec         int                     `json:"idle_timeout_sec"`
 	CustomTemplatesEnabled bool                    `json:"custom_templates_enabled"`
@@ -83,11 +85,13 @@ type RuntimeStatus struct {
 
 // TunnelSummary shows concise live room mapping status on this relay node.
 type TunnelSummary struct {
-	ID         string   `json:"id"`
-	UserID     string   `json:"user_id"`
-	GameID     string   `json:"game_id"`
-	ClientWGIP string   `json:"client_wg_ip"`
-	Ports      []uint16 `json:"ports"`
+	ID            string   `json:"id"`
+	UserID        string   `json:"user_id"`
+	GameID        string   `json:"game_id"`
+	Mode          string   `json:"mode,omitempty"`
+	ClientWGIP    string   `json:"client_wg_ip"`
+	Ports         []uint16 `json:"ports"`
+	PortProtocols []string `json:"port_protocols,omitempty"`
 }
 
 type peerActivity struct {
@@ -507,17 +511,24 @@ func (a *Agent) reconcileAt(ctx context.Context, now time.Time) error {
 		})
 		clientIPs = append(clientIPs, tun.ClientWGIP)
 		summaries = append(summaries, TunnelSummary{
-			ID:         tun.ID,
-			UserID:     tun.UserID,
-			GameID:     tun.GameID,
-			ClientWGIP: tun.ClientWGIP,
-			Ports:      append([]uint16(nil), tun.Ports...),
+			ID:            tun.ID,
+			UserID:        tun.UserID,
+			GameID:        tun.GameID,
+			Mode:          tun.Mode,
+			ClientWGIP:    tun.ClientWGIP,
+			Ports:         append([]uint16(nil), tun.Ports...),
+			PortProtocols: append([]string(nil), tun.PortProtocols...),
 		})
-		for _, p := range tun.Ports {
+		for i, p := range tun.Ports {
+			protoStr := "udp"
+			if i < len(tun.PortProtocols) && tun.PortProtocols[i] != "" {
+				protoStr = tun.PortProtocols[i]
+			}
 			mappings = append(mappings, nft.PortMapping{
 				PublicPort: p,
 				TargetIP:   tun.ClientWGIP,
 				TargetPort: p,
+				Protocol:   protoStr,
 			})
 		}
 	}
@@ -586,6 +597,8 @@ func (a *Agent) syncStaticEgressCIDRs(ctx context.Context) error {
 
 func (a *Agent) updateStatusSnapshot(summaries []TunnelSummary, latencies map[string]int, wgHandshakeOK *bool, trafficStats *proto.NodeTrafficStats, exceeded bool) {
 	a.statusMu.Lock()
+	a.status.AllowTCP = a.cfg.Node.AllowTCP
+	a.status.AllowEgress = a.cfg.Node.AllowEgress
 	a.status.Registered = a.lastReg
 	a.status.TrafficExceeded = exceeded
 	a.status.ActiveTunnels = len(summaries)
@@ -633,6 +646,9 @@ func (a *Agent) setStatusError(msg string) {
 }
 
 func (a *Agent) isDomainAllowed(fqdn string) bool {
+	if a.cfg.Node.AllowEgress {
+		return strings.TrimSpace(fqdn) != ""
+	}
 	if a.cfg.TemplateLoader != nil {
 		return a.cfg.TemplateLoader.MatchDomain(fqdn)
 	}

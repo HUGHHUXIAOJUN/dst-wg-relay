@@ -139,3 +139,45 @@ func TestRouterDNSAndSplitTunnelRoundtrip(t *testing.T) {
 		t.Fatalf("expected LAN traffic to bypass tunnel, got %v", act)
 	}
 }
+
+func TestRouterPortRewriteNATSymmetric(t *testing.T) {
+	spec := gamespec.DefaultRegistry()["palworld"]
+	r := NewRouter(RouterConfig{
+		ClientWGIP:     netip.MustParseAddr("10.66.0.2"),
+		ServerWGIP:     netip.MustParseAddr("10.66.0.1"),
+		MatchDomain:    spec.MatchesDomain,
+		ServerPorts:    []uint16{20005},
+		LocalPorts:     []uint16{8211},
+		DefaultLocalIP: netip.MustParseAddr("192.168.1.50"),
+		DefaultIfIdx:   7,
+	})
+	now := time.Now()
+
+	// 1. Visitor arrives via relay public port 20005 -> rewritten to local port 8211 & local NIC IP.
+	inPkt := buildUDPPacket([4]byte{198, 51, 100, 99}, [4]byte{10, 66, 0, 2}, 49000, 20005, []byte("pal-join"))
+	route, isDNS, ok := r.HandleInbound(inPkt)
+	if !ok || isDNS || route.TargetIP.String() != "192.168.1.50" {
+		t.Fatalf("unexpected inbound route for rewritten port: route=%+v ok=%v", route, ok)
+	}
+	inTup, _ := InspectIPv4Tuple(inPkt)
+	if inTup.DstIP.String() != "192.168.1.50" || inTup.DstPort != 8211 || inTup.SrcPort != 49000 {
+		t.Fatalf("expected inbound rewritten to 192.168.1.50:8211, got %+v", inTup)
+	}
+
+	// 2. Game replies from local fixed port 8211 -> rewritten to ClientWGIP:20005.
+	outPkt := buildUDPPacket([4]byte{192, 168, 1, 50}, [4]byte{198, 51, 100, 99}, 8211, 49000, []byte("pal-ack"))
+	act, dirty := r.HandleOutbound(outPkt, 7, 0, now)
+	if act != ActionTunnel || !dirty {
+		t.Fatalf("expected local 8211 packet to enter tunnel, got act=%v dirty=%v", act, dirty)
+	}
+	outTup, _ := InspectIPv4Tuple(outPkt)
+	if outTup.SrcIP.String() != "10.66.0.2" || outTup.SrcPort != 20005 || outTup.DstPort != 49000 {
+		t.Fatalf("expected outbound rewritten to 10.66.0.2:20005, got %+v", outTup)
+	}
+
+	// 3. Unmapped socket on port 20005 from an unrelated process is NOT mistakenly captured when LocalPorts=[8211].
+	unrelated := buildUDPPacket([4]byte{192, 168, 1, 50}, [4]byte{198, 51, 100, 99}, 20005, 49001, []byte("other"))
+	if act, _ := r.HandleOutbound(unrelated, 7, 0, now); act != ActionPass {
+		t.Fatalf("expected unrelated socket on public port 20005 to bypass when mapped from local 8211, got %v", act)
+	}
+}

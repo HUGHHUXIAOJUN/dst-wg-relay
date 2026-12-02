@@ -555,3 +555,141 @@ func TestGRPCActivePushHTTP2EndToEnd(t *testing.T) {
 		t.Fatalf("expected ErrInstanceReleased after release, got %v", err)
 	}
 }
+
+func TestAllowTCPReachabilityAndPortForwardHTTP(t *testing.T) {
+	pingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer pingSrv.Close()
+
+	// Listen both UDP and TCP loopback Responders on arbitrary ports (use same port if possible, or test netListenLoopbackTCP on UDP port).
+	pc, err := netListenLoopbackUDP(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", pc.port))
+	if err != nil {
+		t.Fatalf("listen loopback tcp on udp port %d: %v", pc.port, err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 128)
+				n, err := c.Read(buf)
+				if err != nil {
+					return
+				}
+				msg := strings.TrimRight(string(buf[:n]), "\r\n")
+				if nonce, ok := strings.CutPrefix(msg, "DWRPROBE:"); ok {
+					_, _ = fmt.Fprintf(c, "DWRPONG:%s\n", nonce)
+				}
+			}(conn)
+		}
+	}()
+
+	st, _ := store.NewJSONStore("")
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	alloc := allocator.New(st, allocator.DefaultConfig())
+	srv := New(alloc, Options{
+		AdminToken:              "admin-sec",
+		EnableReachabilityProbe: true,
+		NowFn:                   func() time.Time { return now },
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	kp, _ := wgkey.GenerateKeyPair()
+	regBody, _ := json.Marshal(proto.NodeRegisterRequest{
+		NodeID:         "reach-tcp",
+		InstanceID:     "inst_rtcp",
+		Name:           "Reach TCP",
+		Region:         "Local",
+		PublicIP:       "203.0.113.10",
+		WGPort:         51820,
+		WGPublicKey:    kp.PublicKey,
+		TunnelCIDR:     "10.66.0.0/24",
+		PortRangeStart: 20000,
+		PortRangeEnd:   max(pc.port, 20020),
+		MaxTunnels:     5,
+		AllowTCP:       true,
+		ProbeURL:       pingSrv.URL,
+		UDPProbePort:   pc.port,
+	})
+	regReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/nodes/register", bytes.NewReader(regBody))
+	regReq.Header.Set("Content-Type", "application/json")
+	regReq.Header.Set("Authorization", "Bearer admin-sec")
+	regResp, err := http.DefaultClient.Do(regReq)
+	if err != nil || regResp.StatusCode != http.StatusOK {
+		t.Fatalf("register failed: err=%v resp=%v", err, regResp)
+	}
+	_ = regResp.Body.Close()
+
+	var okTCPPort bool
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		listResp, err := http.Get(ts.URL + "/api/v1/nodes")
+		if err == nil {
+			var out struct {
+				Nodes []proto.NodePublicView `json:"nodes"`
+			}
+			_ = json.NewDecoder(listResp.Body).Decode(&out)
+			_ = listResp.Body.Close()
+			if len(out.Nodes) == 1 && out.Nodes[0].AllowTCP && out.Nodes[0].Reachability != nil &&
+				out.Nodes[0].Reachability.UDPPortOK != nil && *out.Nodes[0].Reachability.UDPPortOK &&
+				out.Nodes[0].Reachability.TCPPortOK != nil && *out.Nodes[0].Reachability.TCPPortOK {
+				okTCPPort = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !okTCPPort {
+		t.Fatalf("expected Reachability.TCPPortOK & UDPPortOK to both become true")
+	}
+
+	cKP, _ := wgkey.GenerateKeyPair()
+	allocBody, _ := json.Marshal(proto.AllocateTunnelRequest{
+		UserID:          "u1",
+		NodeID:          "reach-tcp",
+		Mode:            proto.TunnelModePortForward,
+		ShardCount:      2,
+		Protocols:       []string{"tcp", "both"},
+		ClientPublicKey: cKP.PublicKey,
+	})
+	allocResp, err := http.Post(ts.URL+"/api/v1/tunnels/allocate", "application/json", bytes.NewReader(allocBody))
+	if err != nil || allocResp.StatusCode != http.StatusOK {
+		t.Fatalf("allocate port_forward failed: err=%v resp=%v", err, allocResp)
+	}
+	var aOut proto.AllocateTunnelResponse
+	_ = json.NewDecoder(allocResp.Body).Decode(&aOut)
+	_ = allocResp.Body.Close()
+	if aOut.Tunnel.Mode != proto.TunnelModePortForward || len(aOut.Tunnel.PortProtocols) != 2 ||
+		aOut.Tunnel.PortProtocols[0] != "tcp" || aOut.Tunnel.PortProtocols[1] != "both" {
+		t.Fatalf("unexpected HTTP port_forward response: %+v", aOut.Tunnel)
+	}
+
+	// Duplicate preferred_ports request from second client returns HTTP 409 port_conflict.
+	c2KP, _ := wgkey.GenerateKeyPair()
+	dupBody, _ := json.Marshal(proto.AllocateTunnelRequest{
+		UserID:          "u2",
+		NodeID:          "reach-tcp",
+		GameID:          "palworld",
+		PreferredPorts:  []uint16{aOut.Tunnel.Ports[0]},
+		ClientPublicKey: c2KP.PublicKey,
+	})
+	dupResp, err := http.Post(ts.URL+"/api/v1/tunnels/allocate", "application/json", bytes.NewReader(dupBody))
+	if err != nil {
+		t.Fatalf("dup allocate http failed: %v", err)
+	}
+	_ = dupResp.Body.Close()
+	if dupResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected HTTP 409 Conflict for occupied preferred_ports, got %d", dupResp.StatusCode)
+	}
+}

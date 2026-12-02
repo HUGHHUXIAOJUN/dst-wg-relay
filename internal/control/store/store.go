@@ -181,6 +181,11 @@ func cloneState(src State) State {
 			copy(portsCopy, v.Ports)
 			v.Ports = portsCopy
 		}
+		if v.PortProtocols != nil {
+			protoCopy := make([]string, len(v.PortProtocols))
+			copy(protoCopy, v.PortProtocols)
+			v.PortProtocols = protoCopy
+		}
 		if v.RelayToHostMS != nil {
 			ms := *v.RelayToHostMS
 			v.RelayToHostMS = &ms

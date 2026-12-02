@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"dst-wg-relay/internal/pkg/jsoncfg"
 )
 
 func TestResolveConfigPathPriorityAndExplicit(t *testing.T) {
@@ -172,7 +173,7 @@ func TestApplyConfigPrecedenceAndCLIModeOverride(t *testing.T) {
 	cfg := &ClientConfig{
 		Control:  "http://1.95.127.5:8080",
 		Node:     "relay-01",
-		Forwards: StringList{"127.0.0.1:2888"},
+		Forwards: jsoncfg.StringList{"127.0.0.1:2888"},
 		Shards:   &shardsTwo,
 		DryRun:   &dryTrue,
 	}

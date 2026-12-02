@@ -1,0 +1,9 @@
+{
+  "comment": "复制为 /etc/dst-wg-relay/control-server.json（建议 chmod 600）后即可直接执行 control-server",
+  "listen": ":8080",
+  "data": "/var/lib/dst-wg-relay/control.db",
+  "migrate_json": "/var/lib/dst-wg-relay/control-state.json",
+  "web_dir": "/opt/dst-wg-relay/web-dist",
+  "admin_token": "<替换为你的AdminToken>",
+  "reachability_probe": true
+}

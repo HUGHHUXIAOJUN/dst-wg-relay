@@ -72,6 +72,7 @@ func main() {
 
 func runAgent(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	configPathFlag := fs.String("config", envOr("DWR_CONFIG", ""), "Optional JSON config path (auto-loads relay-agent.json / /etc/dst-wg-relay/relay-agent.json)")
 	instance := fs.String("instance", envOr("DWR_INSTANCE", ""), "Optional instance name for multi-panel isolation on one host")
 	nftTable := fs.String("nft-table", envOr("DWR_NFT_TABLE", ""), "Override nftables table name (auto-derived per instance/wg-iface when empty)")
 	controlURL := fs.String("control", envOr("DWR_CONTROL_URL", "http://127.0.0.1:8080"), "Control plane base URL")
@@ -101,7 +102,7 @@ func runAgent(args []string) {
 	upstreamDNS := fs.String("upstream-dns", "1.1.1.1:53", "Upstream recursive DNS server")
 	probeListen := fs.String("probe-listen", envOr("DWR_PROBE_LISTEN", ":18080"), "HTTP /ping listen addr for browser TCP RTT probes (empty disables)")
 	probeURL := fs.String("probe-url", envOr("DWR_PROBE_URL", ""), "Public HTTP/HTTPS /ping URL advertised to web portal")
-	udpProbe := fs.Bool("udp-probe", true, "Listen on port-end (when port-end > port-start) for Control Plane UDP security-group reachability probes")
+	udpProbe := fs.Bool("udp-probe", true, "Listen on port-end (when port-end > portStart) for Control Plane UDP security-group reachability probes")
 	grpcPush := fs.Bool("grpc-push", true, "Subscribe to Control Plane gRPC stream for millisecond-level tunnel/node updates")
 	grpcAddr := fs.String("grpc-addr", envOr("DWR_GRPC_ADDR", ""), "Optional explicit gRPC push target host:port (defaults to --control host/port)")
 	syncInterval := fs.Duration("sync-interval", 5*time.Second, "Reconciliation polling interval")
@@ -117,6 +118,75 @@ func runAgent(args []string) {
 	dryRun := fs.Bool("dry-run", false, "Simulate wg/nftables/tc without Linux root privileges")
 	_ = fs.Parse(args)
 
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	exePath, _ := os.Executable()
+	workDir, _ := os.Getwd()
+	cfgPath, hasCfg, err := resolveRelayConfigPath(*configPathFlag, *instance, exePath, workDir)
+	if err != nil {
+		logger.Error("invalid --config relay preset", "err", err)
+		os.Exit(2)
+	}
+	if hasCfg {
+		cfg, tooPermissive, err := loadRelayConfig(cfgPath)
+		if err != nil {
+			logger.Error("failed to load relay preset config", "path", cfgPath, "err", err)
+			os.Exit(2)
+		}
+		if tooPermissive && cfg.EnrollToken != "" {
+			logger.Warn("relay config contains enroll_token and is readable by group/others; recommend chmod 600", "path", cfgPath)
+		}
+		if err := applyRelayConfig(fs, &cfg, relayFlagRefs{
+			instance:          instance,
+			nftTable:          nftTable,
+			controlURL:        controlURL,
+			enrollToken:       enrollToken,
+			adminToken:        adminToken,
+			stateDir:          stateDir,
+			nodeID:            nodeID,
+			nodeName:          nodeName,
+			region:            region,
+			publicIP:          publicIP,
+			publicIface:       publicIface,
+			wgIface:           wgIface,
+			wgPort:            wgPort,
+			wgPubKey:          wgPubKey,
+			tunnelCIDR:        tunnelCIDR,
+			portStart:         portStart,
+			portEnd:           portEnd,
+			maxTunnels:        maxTunnels,
+			rateMbps:          rateMbps,
+			peerUDPPPS:        peerUDPPPS,
+			peerUDPBurst:      peerUDPBurst,
+			isPrivate:         isPrivate,
+			allowTCP:          allowTCP,
+			allowEgress:       allowEgress,
+			enableDNS:         enableDNS,
+			dnsListen:         dnsListen,
+			upstreamDNS:       upstreamDNS,
+			probeListen:       probeListen,
+			probeURL:          probeURL,
+			udpProbe:          udpProbe,
+			grpcPush:          grpcPush,
+			grpcAddr:          grpcAddr,
+			syncInterval:      syncInterval,
+			idleTimeoutFlag:   idleTimeoutFlag,
+			clientOfflineTTL:  clientOfflineTTL,
+			trafficMode:       trafficMode,
+			trafficIface:      trafficIface,
+			monthlyLimitGB:    monthlyLimitGB,
+			customTmplFile:    customTmplFile,
+			customTmplURL:     customTmplURL,
+			customTmplRefresh: customTmplRefresh,
+			customTmplNote:    customTmplNote,
+			dryRun:            dryRun,
+		}); err != nil {
+			logger.Error("apply relay preset config failed", "path", cfgPath, "err", err)
+			os.Exit(2)
+		}
+		logger.Info("loaded relay preset config", "path", cfgPath)
+	}
+
 	instName := sanitizeInstance(*instance)
 	appName, serviceName := resolveInstanceNames(instName)
 
@@ -124,8 +194,6 @@ func runAgent(args []string) {
 	if token == "" {
 		token = strings.TrimSpace(*enrollToken)
 	}
-
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	idleTimeout, err := parseIdleTimeout(*idleTimeoutFlag)
 	if err != nil {
@@ -802,7 +870,7 @@ func handleServiceCmd(args []string) {
 
 func printUsage() {
 	fmt.Print(`Usage:
-  relay-agent [run] [flags]             Start relay agent (supports --private, --allow-tcp, --allow-egress, --enroll-token, --instance)
+  relay-agent [run] [flags]             Start relay agent (auto-loads relay-agent.json or /etc/dst-wg-relay/relay-agent.json; supports --config, --private, --allow-tcp, --allow-egress, --instance)
   relay-agent status [--instance name]  Show live running status and autostart state
   relay-agent stop | restart [--instance name]
   relay-agent release [--instance name] [--control URL --node-id ID --enroll-token TOKEN]

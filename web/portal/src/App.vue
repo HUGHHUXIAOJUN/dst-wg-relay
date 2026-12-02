@@ -95,6 +95,7 @@ const resettingTraffic = ref(false)
 
 // 启动命令生成器状态（折叠展示）
 const showCmdBuilder = ref(false)
+const cmdOutputTab = ref<'cli' | 'json'>('cli')
 const cmdControlURL = ref(window.location.origin)
 const cmdNodeID = ref('')
 const cmdNodeName = ref('')
@@ -290,6 +291,44 @@ const generatedRunCommand = computed(() => {
   return parts.join(' \\\n  ')
 })
 
+const generatedRelayConfigJSON = computed(() => {
+  const token = currentUser.value?.enroll_token || '<你的EnrollToken>'
+  const ctrl = (cmdControlURL.value || '').trim() || '<控制面URL>'
+  const nid = (cmdNodeID.value || '').trim() || 'node-01'
+  const name = (cmdNodeName.value || '').trim() || '我的中继节点'
+  const region = (cmdRegion.value || '').trim() || 'auto'
+  const pubIP = (cmdPublicIP.value || '').trim() || '<中转机公网IP>'
+
+  const cfg: Record<string, unknown> = {
+    control: ctrl,
+    enroll_token: token,
+    node_id: nid,
+    name,
+    region,
+    public_ip: pubIP,
+    port_start: cmdPortStart.value || 20000,
+    port_end: cmdPortEnd.value || 21000,
+    max_tunnels: cmdMaxTunnels.value || 100,
+    rate_mbps: cmdRateMbps.value ?? 10,
+    idle_timeout: (cmdIdleTimeout.value || 'never').trim() || 'never',
+    traffic_mode: cmdTrafficMode.value || 'auto',
+    private: cmdPrivate.value,
+    allow_tcp: cmdAllowTCP.value,
+    allow_egress: cmdAllowEgress.value,
+    dns_proxy: true,
+  }
+  if (Number(cmdMonthlyLimitGB.value) > 0) {
+    cfg.monthly_limit_gb = Number(cmdMonthlyLimitGB.value)
+  }
+  if (cmdCustomTemplates.value) {
+    cfg.custom_templates_file = '/etc/dst-wg-relay/custom-games.json'
+    if (cmdCustomNote.value.trim()) {
+      cfg.custom_templates_note = cmdCustomNote.value.trim()
+    }
+  }
+  return JSON.stringify(cfg, null, 2)
+})
+
 function quoteArg(v: string): string {
   if (/^[a-zA-Z0-9._:/-]+$/.test(v)) {
     return v
@@ -323,7 +362,7 @@ async function copyText(text: string, label: string) {
   }
 }
 
-function downloadTextFile(filename: string, content: string, label: string) {
+function downloadTextFile(filename: string, content: string, hint = '') {
   const blob = new Blob([content + '\n'], { type: 'application/json;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
@@ -333,7 +372,7 @@ function downloadTextFile(filename: string, content: string, label: string) {
   a.click()
   document.body.removeChild(a)
   URL.revokeObjectURL(url)
-  noticeMsg.value = `已下载 ${filename}（请放在 host-client.exe 同目录使用${label ? `，${label}` : ''}）`
+  noticeMsg.value = `已下载 ${filename}${hint ? `（${hint}）` : ''}`
 }
 
 const manageableNodeIds = computed(() => {
@@ -743,8 +782,14 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
             复制 Token
           </button>
         </div>
-        <div style="display: flex; gap: 8px">
-          <button class="btn" @click="copyText(generatedRunCommand, '节点启动命令')">复制节点命令</button>
+        <div style="display: flex; flex-wrap: wrap; gap: 8px">
+          <button v-if="cmdOutputTab === 'cli'" class="btn" @click="copyText(generatedRunCommand, '节点启动命令')">复制节点命令</button>
+          <template v-else>
+            <button class="btn" @click="copyText(generatedRelayConfigJSON, 'relay-agent.json 配置')">复制节点 JSON</button>
+            <button class="btn btn-primary" @click="downloadTextFile('relay-agent.json', generatedRelayConfigJSON, '放到 /etc/dst-wg-relay/ 且 chmod 600')">
+              下载 relay-agent.json
+            </button>
+          </template>
           <button class="btn" @click="showCmdBuilder = !showCmdBuilder">
             {{ showCmdBuilder ? '收起接入命令与参数设置' : '展开接入命令与参数设置' }}
           </button>
@@ -760,10 +805,20 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
       </div>
 
       <div v-if="showCmdBuilder" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(52, 211, 153, 0.25)">
-        <div style="font-size: 12px; opacity: 0.9">
-          修改下方参数会实时更新启动命令（去掉 <span class="mono">--private</span> 即为所有人可见的公共节点；节点默认容量 100 房间）：
+        <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px">
+          <div style="font-size: 12px; opacity: 0.9">
+            修改下方参数会实时更新配置（去掉 <span class="mono">--private</span> 即公共节点；含 Token 的 JSON 建议 <span class="mono">chmod 600</span>）：
+          </div>
+          <div style="display: flex; gap: 6px">
+            <button :class="['btn', cmdOutputTab === 'cli' ? 'btn-active' : '']" @click="cmdOutputTab = 'cli'">
+              CLI 命令行
+            </button>
+            <button :class="['btn', cmdOutputTab === 'json' ? 'btn-active' : '']" @click="cmdOutputTab = 'json'">
+              relay-agent.json 配置
+            </button>
+          </div>
         </div>
-        <pre class="code-block" style="margin-bottom: 12px">{{ generatedRunCommand }}</pre>
+        <pre class="code-block" style="margin-bottom: 12px">{{ cmdOutputTab === 'cli' ? generatedRunCommand : generatedRelayConfigJSON }}</pre>
 
         <div class="form-grid">
           <label class="form-label">
@@ -1135,7 +1190,7 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
                 <button class="btn" @click="copyText(generatedClientConfigJSON, 'host-client.json 配置')">
                   复制 JSON 配置
                 </button>
-                <button class="btn btn-primary" @click="downloadTextFile('host-client.json', generatedClientConfigJSON, '双击 exe 即生效')">
+                <button class="btn btn-primary" @click="downloadTextFile('host-client.json', generatedClientConfigJSON, '放在 host-client.exe 同目录双击即生效')">
                   下载 host-client.json
                 </button>
               </template>

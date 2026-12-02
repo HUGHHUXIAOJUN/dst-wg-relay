@@ -22,6 +22,7 @@ import (
 )
 
 func main() {
+	configPathFlag := flag.String("config", envOr("DWR_CONFIG", ""), "Optional JSON config path (auto-loads control-server.json / /etc/dst-wg-relay/control-server.json)")
 	listen := flag.String("listen", envOr("DWR_LISTEN", ":8080"), "HTTP + HTTP/2 h2c (gRPC push) listen address")
 	grpcListen := flag.String("grpc-listen", envOr("DWR_GRPC_LISTEN", ""), "Optional dedicated TCP listen address for pure gRPC push (e.g. :9090)")
 	dataPath := flag.String("data", envOr("DWR_DATA", "./data/control.db"), "State file path (.db/.sqlite uses SQLite WAL; .json uses JSON; empty uses memory)")
@@ -38,6 +39,43 @@ func main() {
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	exePath, _ := os.Executable()
+	workDir, _ := os.Getwd()
+	cfgPath, hasCfg, err := resolveControlConfigPath(*configPathFlag, exePath, workDir)
+	if err != nil {
+		logger.Error("invalid --config control preset", "err", err)
+		os.Exit(2)
+	}
+	if hasCfg {
+		parsedCfg, tooPermissive, err := loadControlConfig(cfgPath)
+		if err != nil {
+			logger.Error("failed to load control config", "path", cfgPath, "err", err)
+			os.Exit(2)
+		}
+		if tooPermissive && parsedCfg.AdminToken != "" {
+			logger.Warn("control config contains admin_token and is readable by group/others; recommend chmod 600", "path", cfgPath)
+		}
+		if err := applyControlConfig(flag.CommandLine, &parsedCfg, controlFlagRefs{
+			listen:            listen,
+			grpcListen:        grpcListen,
+			dataPath:          dataPath,
+			migrateJSON:       migrateJSON,
+			adminToken:        adminToken,
+			webDir:            webDir,
+			trustProxy:        trustProxy,
+			reachabilityProbe: reachabilityProbe,
+			leaseTTL:          leaseTTL,
+			nodeOfflineAfter:  nodeOfflineAfter,
+			nodeEvictAfter:    nodeEvictAfter,
+			maxPerUser:        maxPerUser,
+			maxPerIP:          maxPerIP,
+		}); err != nil {
+			logger.Error("apply control config failed", "path", cfgPath, "err", err)
+			os.Exit(2)
+		}
+		logger.Info("loaded control preset config", "path", cfgPath)
+	}
 
 	st, storeCloser, err := openControlStore(*dataPath, *migrateJSON, logger)
 	if err != nil {

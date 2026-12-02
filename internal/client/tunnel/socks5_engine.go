@@ -182,14 +182,14 @@ func (s *socks5Server) serve(ctx context.Context, ln net.Listener) error {
 }
 
 func (s *socks5Server) handleClient(ctx context.Context, c net.Conn) {
-	closed := false
+	var closeOnce sync.Once
 	closeConn := func() {
-		if !closed {
-			closed = true
-			_ = c.Close()
-		}
+		closeOnce.Do(func() { _ = c.Close() })
 	}
 	defer closeConn()
+
+	stopClose := context.AfterFunc(ctx, closeConn)
+	defer stopClose()
 
 	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 	if !s.negotiateAuth(c) {
@@ -401,6 +401,13 @@ func (s *socks5Server) handleUDPAssociate(ctx context.Context, tcpConn net.Conn)
 
 	assocCtx, cancelAssoc := context.WithCancel(ctx)
 	defer cancelAssoc()
+
+	// Ensure context cancellation unblocks both the TCP control socket reader and UDP relay socket.
+	stopWatch := context.AfterFunc(assocCtx, func() {
+		_ = tcpConn.Close()
+		_ = udpLn.Close()
+	})
+	defer stopWatch()
 
 	// Watch TCP control socket: RFC 1928 closes UDP relay once control TCP closes.
 	go func() {

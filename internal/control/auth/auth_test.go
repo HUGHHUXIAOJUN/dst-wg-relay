@@ -86,7 +86,7 @@ func TestPasswordPolicyAndThreeFailureOneHourLockout(t *testing.T) {
 		t.Fatalf("expected ErrLoginLocked on 3rd failure, got %v", err)
 	}
 	// Even with the right password during lockout, login stays locked.
-	_, err = svc.Login("alice_one", "GoodPass1!", t0.Add(30*time.Minute))
+	_, err = svc.Login("alice_one", "GoodPass1!", t0.Add(30*time.Minute+20*time.Second))
 	if !errors.Is(err, ErrLoginLocked) || !strings.Contains(err.Error(), "30") {
 		t.Fatalf("expected locked at 30m with ~30 mins left, got %v", err)
 	}

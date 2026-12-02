@@ -49,6 +49,85 @@ func TestResolveRegionAutoAndManual(t *testing.T) {
 	}
 }
 
+func TestResolveRegionMultiSourceFallbackRetryAndTimeout(t *testing.T) {
+	// Case 1: primary (ip-api) fails, secondary (ipinfo.io) succeeds immediately.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream busy", http.StatusServiceUnavailable)
+	}))
+	defer failSrv.Close()
+
+	ipInfoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"ip":      "1.95.127.5",
+			"country": "CN",
+			"region":  "Guizhou",
+			"city":    "Guiyang",
+		})
+	}))
+	defer ipInfoSrv.Close()
+
+	providers := []geoIPProvider{
+		{name: "ip-api", urlTemplate: failSrv.URL + "/%s", parse: parseIPAPIResponse},
+		{name: "ipinfo", urlTemplate: ipInfoSrv.URL + "/%s", parse: parseIPInfoResponse},
+	}
+	if got := resolveRegionWithProviders(context.Background(), "auto", "1.95.127.5", false, providers, 0, ipInfoSrv.Client()); got != "CN-Guizhou-Guiyang" {
+		t.Fatalf("expected ipinfo fallback CN-Guizhou-Guiyang, got %q", got)
+	}
+
+	// Case 2: first round fails on all sources, second round (single retry) succeeds.
+	var primaryCalls atomic.Int32
+	var fallbackCalls atomic.Int32
+	flakyPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if primaryCalls.Add(1) == 1 {
+			http.Error(w, "temporary error", http.StatusBadGateway)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"status":     "success",
+			"country":    "中国",
+			"regionName": "贵州省",
+			"city":       "贵阳",
+		})
+	}))
+	defer flakyPrimary.Close()
+
+	flakyFallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls.Add(1)
+		http.Error(w, "temporary error", http.StatusBadGateway)
+	}))
+	defer flakyFallback.Close()
+
+	retryProviders := []geoIPProvider{
+		{name: "ip-api", urlTemplate: flakyPrimary.URL + "/%s", parse: parseIPAPIResponse},
+		{name: "ipinfo", urlTemplate: flakyFallback.URL + "/%s", parse: parseIPInfoResponse},
+	}
+	if got := resolveRegionWithProviders(context.Background(), "auto", "1.95.127.5", false, retryProviders, time.Millisecond, flakyPrimary.Client()); got != "中国-贵州省-贵阳" {
+		t.Fatalf("expected retry to resolve 中国-贵州省-贵阳, got %q", got)
+	}
+	if primaryCalls.Load() != 2 || fallbackCalls.Load() != 1 {
+		t.Fatalf("expected 2 primary calls and 1 fallback call before success, got primary=%d fallback=%d", primaryCalls.Load(), fallbackCalls.Load())
+	}
+
+	// Case 3: all attempts fail across initial round + single retry -> returns "超时".
+	var deadCalls atomic.Int32
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deadCalls.Add(1)
+		http.Error(w, "down", http.StatusGatewayTimeout)
+	}))
+	defer deadSrv.Close()
+
+	deadProviders := []geoIPProvider{
+		{name: "ip-api", urlTemplate: deadSrv.URL + "/%s", parse: parseIPAPIResponse},
+		{name: "ipinfo", urlTemplate: deadSrv.URL + "/%s", parse: parseIPInfoResponse},
+	}
+	if got := resolveRegionWithProviders(context.Background(), "auto", "1.95.127.5", false, deadProviders, time.Millisecond, deadSrv.Client()); got != "超时" {
+		t.Fatalf("expected timeout fallback 超时, got %q", got)
+	}
+	if deadCalls.Load() != 4 {
+		t.Fatalf("expected 4 total calls (2 providers x 2 rounds), got %d", deadCalls.Load())
+	}
+}
+
 func TestTemplateLoaderPerNodeIsolationAndOnlineFallback(t *testing.T) {
 	dir := t.TempDir()
 	filePath := filepath.Join(dir, "custom.json")

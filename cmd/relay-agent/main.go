@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -88,7 +89,7 @@ func runAgent(args []string) {
 	nodeName := fs.String("name", envOr("DWR_NODE_NAME", "公益测试节点 01"), "Display name")
 	region := fs.String("region", envOr("DWR_REGION", "auto"), "Region / ISP tag (use 'auto' to auto-detect from public IP)")
 	publicIP := fs.String("public-ip", envOr("DWR_PUBLIC_IP", "203.0.113.10"), "Node public IPv4 address")
-	publicIface := fs.String("public-iface", envOr("DWR_PUBLIC_IFACE", "eth0"), "Public network interface name")
+	publicIface := fs.String("public-iface", envOr("DWR_PUBLIC_IFACE", "auto"), "Public network interface name (auto detects default route iface)")
 	wgIface := fs.String("wg-iface", envOr("DWR_WG_IFACE", "wg0"), "WireGuard interface name")
 	wgPort := fs.Uint("wg-port", 51820, "WireGuard UDP listen port")
 	wgPubKey := fs.String("wg-pubkey", envOr("DWR_WG_PUBKEY", ""), "WireGuard interface public key (auto-read in Linux or generated in dry-run if empty)")
@@ -224,9 +225,14 @@ func runAgent(args []string) {
 	resolvedRegion := agent.ResolveRegion(regionCtx, *region, *publicIP, *dryRun, nil)
 	regionCancel()
 
+	resolvedPublicIface := nft.ResolvePublicInterface(context.Background(), *publicIface, *dryRun)
+	if strings.EqualFold(strings.TrimSpace(*publicIface), "auto") || strings.TrimSpace(*publicIface) == "" {
+		logger.Info("resolved public network interface", "public_iface", resolvedPublicIface)
+	}
+
 	monIface := strings.TrimSpace(*trafficIface)
 	if monIface == "" {
-		monIface = *publicIface
+		monIface = resolvedPublicIface
 	}
 	normalizedTrafficMode, err := traffic.NormalizeMode(*trafficMode)
 	if err != nil {
@@ -298,11 +304,20 @@ func runAgent(args []string) {
 		qosMgr     qos.Manager
 		hostProber probe.HostProber
 	)
+	var probeTCPPort uint16
+	if *probeListen != "" {
+		if _, portStr, err := net.SplitHostPort(*probeListen); err == nil {
+			if pNum, convErr := strconv.Atoi(portStr); convErr == nil && pNum > 0 && pNum <= 65535 {
+				probeTCPPort = uint16(pNum)
+			}
+		}
+	}
 	nftCfg := nft.Config{
 		TableName:       resolveNFTTable(*nftTable, instName, *wgIface),
-		PublicIface:     *publicIface,
+		PublicIface:     resolvedPublicIface,
 		WGIface:         *wgIface,
 		WGPort:          uint16(*wgPort),
+		ProbePort:       probeTCPPort,
 		PortStart:       uint16(*portStart),
 		PortEnd:         uint16(*portEnd),
 		AllowTCP:        *allowTCP,

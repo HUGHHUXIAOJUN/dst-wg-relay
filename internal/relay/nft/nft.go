@@ -31,6 +31,7 @@ type Config struct {
 	PublicIface     string
 	WGIface         string
 	WGPort          uint16
+	ProbePort       uint16
 	PortStart       uint16
 	PortEnd         uint16
 	AllowTCP        bool // Enable @tcp_port_to_peer DNAT + SYN guard (opt-in)
@@ -332,14 +333,21 @@ func sanitizeIdent(v string) string {
 
 // CLIManager executes atomic scripts using `nft -f -`.
 type CLIManager struct {
-	cfg    Config
-	logger *slog.Logger
+	cfg              Config
+	logger           *slog.Logger
+	hostOps          hostOSOps
+	mu               sync.Mutex
+	addedDockerRules []dockerRuleSpec
 }
 
 // NewCLIManager creates an nftables manager executing `nft -f -` on Linux.
 func NewCLIManager(cfg Config, logger *slog.Logger) *CLIManager {
 	cfg.TableName = SanitizeTableName(cfg.TableName)
-	return &CLIManager{cfg: cfg, logger: logger}
+	return &CLIManager{
+		cfg:     cfg,
+		logger:  logger,
+		hostOps: defaultHostOSOps(),
+	}
 }
 
 func (m *CLIManager) EnsureBase(ctx context.Context) error {

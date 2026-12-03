@@ -83,6 +83,7 @@ type NodeReachability struct {
 	UDPPortOK     *bool     `json:"udp_port_ok,omitempty"`     // Control -> node udp_probe_port echo check
 	TCPPortOK     *bool     `json:"tcp_port_ok,omitempty"`     // Control -> node port_end TCP echo check when allow_tcp is true
 	WGHandshakeOK *bool     `json:"wg_handshake_ok,omitempty"` // True once WG handshake seen; false if tunnels stall
+	HostWarnings  []string  `json:"host_warnings,omitempty"`   // Relay-local firewall / forwarding diagnostic warnings
 	CheckedAt     time.Time `json:"checked_at,omitempty"`
 }
 
@@ -107,6 +108,9 @@ func (r *NodeReachability) Clone() *NodeReachability {
 	if r.WGHandshakeOK != nil {
 		v := *r.WGHandshakeOK
 		cp.WGHandshakeOK = &v
+	}
+	if r.HostWarnings != nil {
+		cp.HostWarnings = append([]string(nil), r.HostWarnings...)
 	}
 	return &cp
 }
@@ -287,6 +291,8 @@ type NodeHeartbeatRequest struct {
 	StaleTunnelIDs         []string          `json:"stale_tunnel_ids,omitempty"`
 	TunnelLatencies        map[string]int    `json:"tunnel_latencies,omitempty"`
 	WGHandshakeOK          *bool             `json:"wg_handshake_ok,omitempty"`
+	HostCheckOK            *bool             `json:"host_check_ok,omitempty"`
+	HostWarnings           []string          `json:"host_warnings,omitempty"`
 	Traffic                *NodeTrafficStats `json:"traffic,omitempty"`
 	TrafficExceeded        bool              `json:"traffic_exceeded,omitempty"`
 	AppliedTrafficResetSeq uint64            `json:"applied_traffic_reset_seq,omitempty"`

@@ -367,14 +367,23 @@ func (s *Service) HeartbeatNode(nodeID string, req proto.NodeHeartbeatRequest, c
 
 		rec.LastSeenAt = nowUTC
 		rec.Online = true
-		if req.WGHandshakeOK != nil {
+		if req.WGHandshakeOK != nil || req.HostCheckOK != nil {
 			if rec.Reachability == nil {
 				rec.Reachability = &proto.NodeReachability{}
 			} else {
 				rec.Reachability = rec.Reachability.Clone()
 			}
-			v := *req.WGHandshakeOK
-			rec.Reachability.WGHandshakeOK = &v
+			if req.WGHandshakeOK != nil {
+				v := *req.WGHandshakeOK
+				rec.Reachability.WGHandshakeOK = &v
+			}
+			if req.HostCheckOK != nil {
+				if len(req.HostWarnings) > 0 {
+					rec.Reachability.HostWarnings = append([]string(nil), req.HostWarnings...)
+				} else {
+					rec.Reachability.HostWarnings = nil
+				}
+			}
 		}
 		rec.Reachability = computeNodeReachability(rec.Reachability)
 		rec.Status = resolveNodeStatus(rec, now, s.cfg.NodeOfflineAfter)
@@ -1264,6 +1273,7 @@ func computeNodeReachability(r *proto.NodeReachability) *proto.NodeReachability 
 	}
 
 	var warns []string
+	warns = append(warns, out.HostWarnings...)
 	if out.WGHandshakeOK != nil && !*out.WGHandshakeOK {
 		warns = append(warns, "WG端口握手超时(检查51820/udp安全组)")
 	}

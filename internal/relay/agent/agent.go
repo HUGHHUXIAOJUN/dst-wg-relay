@@ -13,6 +13,7 @@ import (
 	"maps"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -79,6 +80,7 @@ type RuntimeStatus struct {
 	TrafficExceeded        bool                    `json:"traffic_exceeded"`
 	Traffic                *proto.NodeTrafficStats `json:"traffic,omitempty"`
 	WGHandshakeOK          *bool                   `json:"wg_handshake_ok,omitempty"`
+	HostWarnings           []string                `json:"host_warnings,omitempty"`
 	Registered             bool                    `json:"registered"`
 	ActiveTunnels          int                     `json:"active_tunnels"`
 	Tunnels                []TunnelSummary         `json:"tunnels,omitempty"`
@@ -115,7 +117,10 @@ type Agent struct {
 	lastReg         bool
 	regFailures     int
 	nextRegAttempt  time.Time
-	lastProbeAt     time.Time
+	lastProbeAt        time.Time
+	lastHostCheckAt    time.Time
+	hostCheckOK        *bool
+	hostWarnings       []string
 	latencies          map[string]int
 	peerActivity       map[string]peerActivity
 	trafficExceeded    bool
@@ -209,6 +214,9 @@ func (a *Agent) StatusSnapshot() RuntimeStatus {
 	if len(a.status.Tunnels) > 0 {
 		cp.Tunnels = append([]TunnelSummary(nil), a.status.Tunnels...)
 	}
+	if len(a.status.HostWarnings) > 0 {
+		cp.HostWarnings = append([]string(nil), a.status.HostWarnings...)
+	}
 	return cp
 }
 
@@ -224,6 +232,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	if err := a.nftMgr.EnsureBase(ctx); err != nil {
 		return fmt.Errorf("ensure base nftables: %w", err)
 	}
+	a.reconcileHostFirewall(ctx, time.Now().UTC(), true)
 	if err := a.syncStaticEgressCIDRs(ctx); err != nil {
 		a.cfg.Logger.Warn("initial static egress cidr sync failed", "err", err)
 	}
@@ -405,6 +414,7 @@ func (a *Agent) ReconcileOnce(ctx context.Context) error {
 }
 
 func (a *Agent) reconcileAt(ctx context.Context, now time.Time) error {
+	a.reconcileHostFirewall(ctx, now, false)
 	if a.cfg.TemplateLoader != nil && a.cfg.TemplateLoader.ReloadIfDue(ctx, now) {
 		a.refreshTemplateNodeFields()
 		if err := a.syncStaticEgressCIDRs(ctx); err != nil {
@@ -614,6 +624,7 @@ func (a *Agent) updateStatusSnapshot(summaries []TunnelSummary, latencies map[st
 	a.status.ActiveTunnels = len(summaries)
 	a.status.Tunnels = summaries
 	a.status.LatenciesMS = maps.Clone(latencies)
+	a.status.HostWarnings = append([]string(nil), a.hostWarnings...)
 	if wgHandshakeOK != nil {
 		v := *wgHandshakeOK
 		a.status.WGHandshakeOK = &v
@@ -644,6 +655,9 @@ func (a *Agent) cleanupDataPlane() {
 	defer cancel()
 	_ = a.nftMgr.SyncPortMappings(cleanCtx, nil)
 	_ = a.nftMgr.SyncStaticEgressCIDRs(cleanCtx, nil)
+	if fwMgr, ok := a.nftMgr.(nft.HostFirewallManager); ok {
+		fwMgr.CleanupHostForward(cleanCtx)
+	}
 	_ = a.wgMgr.SyncPeers(cleanCtx, nil)
 	_ = a.qosMgr.SyncPeerLimits(cleanCtx, nil, 0)
 }
@@ -874,11 +888,45 @@ func (a *Agent) sendHeartbeat(
 		StaleTunnelIDs:         staleIDs,
 		TunnelLatencies:        latencies,
 		WGHandshakeOK:          wgHandshakeOK,
+		HostCheckOK:            a.hostCheckOK,
+		HostWarnings:           a.hostWarnings,
 		Traffic:                trafficStats,
 		TrafficExceeded:        trafficExceeded,
 		AppliedTrafficResetSeq: appliedResetSeq,
 	}, &resp, nil)
 	return resp, err
+}
+
+const hostFirewallCheckInterval = 30 * time.Second
+
+func (a *Agent) reconcileHostFirewall(ctx context.Context, now time.Time, force bool) {
+	fwMgr, ok := a.nftMgr.(nft.HostFirewallManager)
+	if !ok {
+		return
+	}
+	if !force && !a.lastHostCheckAt.IsZero() && now.Sub(a.lastHostCheckAt) < hostFirewallCheckInterval {
+		return
+	}
+	a.lastHostCheckAt = now
+	report := fwMgr.EnsureHostForward(ctx)
+
+	if !slices.Equal(a.hostWarnings, report.Warnings) {
+		if len(report.Warnings) > 0 {
+			a.cfg.Logger.Warn("host firewall / forwarding diagnostics detected issues",
+				"node_id", a.cfg.Node.NodeID,
+				"warnings", report.Warnings,
+			)
+		} else if a.hostCheckOK != nil && !*a.hostCheckOK {
+			a.cfg.Logger.Info("host firewall / forwarding diagnostics cleared", "node_id", a.cfg.Node.NodeID)
+		}
+	}
+
+	okVal := len(report.Warnings) == 0
+	a.hostCheckOK = &okVal
+	a.hostWarnings = append([]string(nil), report.Warnings...)
+	a.statusMu.Lock()
+	a.status.HostWarnings = append([]string(nil), report.Warnings...)
+	a.statusMu.Unlock()
 }
 
 func (a *Agent) fetchSnapshot(ctx context.Context) (proto.NodeSnapshotResponse, error) {

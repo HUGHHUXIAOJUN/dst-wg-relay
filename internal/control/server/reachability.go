@@ -117,9 +117,38 @@ func checkHTTPProbe(ctx context.Context, rawURL string) bool {
 }
 
 func checkEchoProbe(ctx context.Context, network, host string, port uint16) bool {
+	if network == "udp4" || network == "udp" {
+		return checkUDPEchoWithRetry(ctx, network, host, port, 3)
+	}
+	return checkEchoProbeOnce(ctx, network, host, port, 2*time.Second)
+}
+
+func checkUDPEchoWithRetry(ctx context.Context, network, host string, port uint16, attempts int) bool {
+	if attempts < 1 {
+		attempts = 1
+	}
+	for i := 0; i < attempts; i++ {
+		if ctx.Err() != nil {
+			return false
+		}
+		if checkEchoProbeOnce(ctx, network, host, port, 1200*time.Millisecond) {
+			return true
+		}
+		if i+1 < attempts {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(120 * time.Millisecond):
+			}
+		}
+	}
+	return false
+}
+
+func checkEchoProbeOnce(ctx context.Context, network, host string, port uint16, timeout time.Duration) bool {
 	addr := net.JoinHostPort(host, strconv.Itoa(int(port)))
 	var dialer net.Dialer
-	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	conn, err := dialer.DialContext(dialCtx, network, addr)
@@ -128,7 +157,11 @@ func checkEchoProbe(ctx context.Context, network, host string, port uint16) bool
 	}
 	defer conn.Close()
 
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	deadline := time.Now().Add(timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = conn.SetDeadline(deadline)
 	var nonceBytes [6]byte
 	if _, err := rand.Read(nonceBytes[:]); err != nil {
 		return false

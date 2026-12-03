@@ -48,6 +48,7 @@ export interface NodeReachability {
   udp_port_ok?: boolean
   tcp_port_ok?: boolean
   wg_handshake_ok?: boolean
+  host_warnings?: string[]
   checked_at?: string
 }
 

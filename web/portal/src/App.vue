@@ -721,10 +721,22 @@ function nodeReachabilityBadge(node: RelayNode): { label: string; cls: string; t
   const r = node.reachability
   const browserBlocked = Boolean(node.probe_url) && userToRelayMs.value[node.node_id] === null
   if (r?.status === 'warning') {
+    const hasHostWarn = Boolean(r.host_warnings && r.host_warnings.length > 0)
+    const hasExtWarn =
+      r.tcp_probe_ok === false ||
+      r.udp_port_ok === false ||
+      r.tcp_port_ok === false ||
+      r.wg_handshake_ok === false
+    let label = '安全组异常'
+    if (hasHostWarn && !hasExtWarn) {
+      label = '本机防火墙异常'
+    } else if (hasHostWarn && hasExtWarn) {
+      label = '安全组/本机异常'
+    }
     return {
-      label: '安全组异常',
+      label,
       cls: 'badge-warn',
-      title: r.summary || '部分端口外部不可达，请检查云服务器安全组',
+      title: r.summary || '部分端口外部不可达，请检查云服务器安全组与本机防火墙',
     }
   }
   if (browserBlocked && r?.tcp_probe_ok !== true) {
@@ -1232,6 +1244,16 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
                 <span :class="['badge', formatPortCheckState(selectedNode.reachability?.wg_handshake_ok, '待首房').cls]">
                   WG握手(51820/udp): {{ formatPortCheckState(selectedNode.reachability?.wg_handshake_ok, '待首房').label }}
                 </span>
+              </div>
+              <div
+                v-if="selectedNode.reachability?.host_warnings && selectedNode.reachability.host_warnings.length > 0"
+                class="warn-text"
+                style="margin-top: 6px; font-size: 12px"
+              >
+                <div style="font-weight: 600">节点本机防火墙 / 转发自检告警：</div>
+                <div v-for="(hw, idx) in selectedNode.reachability.host_warnings" :key="idx">
+                  • {{ hw }}
+                </div>
               </div>
               <div style="margin-top: 6px; font-size: 12px">
                 端口转发策略：

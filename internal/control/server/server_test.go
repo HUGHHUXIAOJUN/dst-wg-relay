@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -863,5 +864,44 @@ func TestVersionReportingAcrossEndpoints(t *testing.T) {
 	_ = allocResp.Body.Close()
 	if allocResp.StatusCode != http.StatusOK || allocOut.ControlVersion != "v0.1.1" {
 		t.Fatalf("unexpected allocate response: status=%d body=%+v", allocResp.StatusCode, allocOut)
+	}
+}
+
+func TestUDPEchoProbeRetriesTransientDrop(t *testing.T) {
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer pc.Close()
+	port := uint16(pc.LocalAddr().(*net.UDPAddr).Port)
+
+	var seen atomic.Int32
+	go func() {
+		buf := make([]byte, 256)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			msg := string(buf[:n])
+			nonce, ok := strings.CutPrefix(strings.TrimRight(msg, "\r\n"), "DWRPROBE:")
+			if !ok {
+				continue
+			}
+			attempt := seen.Add(1)
+			if attempt < 3 {
+				continue // simulate cross-border transient UDP packet loss on first 2 probes
+			}
+			_, _ = pc.WriteTo([]byte("DWRPONG:"+nonce), addr)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !checkEchoProbe(ctx, "udp4", "127.0.0.1", port) {
+		t.Fatalf("expected checkEchoProbe to succeed on 3rd UDP attempt, seen=%d", seen.Load())
+	}
+	if seen.Load() != 3 {
+		t.Fatalf("expected exactly 3 UDP probe attempts, got %d", seen.Load())
 	}
 }

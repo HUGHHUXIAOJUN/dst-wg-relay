@@ -563,3 +563,87 @@ func TestAgentDisableQoSRateZero(t *testing.T) {
 		t.Fatalf("expected default RateLimitMbps=10, got %d", agDefault.StatusSnapshot().RateLimitMbps)
 	}
 }
+
+type fakeHostFWManager struct {
+	nft.DryRunManager
+	mu       sync.Mutex
+	warnings []string
+	cleaned  bool
+}
+
+func (f *fakeHostFWManager) EnsureHostForward(_ context.Context) nft.HostFirewallReport {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return nft.HostFirewallReport{
+		Warnings: append([]string(nil), f.warnings...),
+	}
+}
+
+func (f *fakeHostFWManager) CleanupHostForward(_ context.Context) {
+	f.mu.Lock()
+	f.cleaned = true
+	f.mu.Unlock()
+}
+
+func TestHostFirewallDiagnosticsReportedAndCleared(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		gotCheckOK  *bool
+		gotWarnings []string
+	)
+	ctrlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/nodes/register":
+			_ = json.NewEncoder(w).Encode(proto.NodeRecord{NodeID: "n1", Online: true})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/nodes/n1/heartbeat":
+			var req proto.NodeHeartbeatRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			gotCheckOK = req.HostCheckOK
+			gotWarnings = append([]string(nil), req.HostWarnings...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(proto.NodeRecord{NodeID: "n1", Online: true})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes/n1/snapshot":
+			_ = json.NewEncoder(w).Encode(proto.NodeSnapshotResponse{Node: proto.NodeRecord{NodeID: "n1", Online: true}})
+		}
+	}))
+	defer ctrlSrv.Close()
+
+	fwMgr := &fakeHostFWManager{
+		DryRunManager: *nft.NewDryRunManager(nft.Config{TableName: "t", PublicIface: "ens3", WGIface: "wg0"}, nil),
+		warnings:      []string{"本机 FORWARD 链拦截了 wg0<->ens3 转发流量"},
+	}
+	ag := New(Config{
+		ControlURL:  ctrlSrv.URL,
+		EnrollToken: "tok",
+		Node:        proto.NodeRegisterRequest{NodeID: "n1", Name: "N1", Region: "R", PublicIP: "1.2.3.4", WGPort: 51820, WGPublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", TunnelCIDR: "10.66.0.0/16", PortRangeStart: 20000, PortRangeEnd: 20100, MaxTunnels: 10},
+	}, wg.NewDryRunManager(nil), fwMgr, qos.NewDryRunManager(nil))
+
+	t0 := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	if err := ag.reconcileAt(context.Background(), t0); err != nil {
+		t.Fatalf("first reconcileAt: %v", err)
+	}
+	mu.Lock()
+	if gotCheckOK == nil || *gotCheckOK || len(gotWarnings) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected HostCheckOK=false and 1 warning, got ok=%v warnings=%v", gotCheckOK, gotWarnings)
+	}
+	mu.Unlock()
+	if st := ag.StatusSnapshot(); len(st.HostWarnings) != 1 {
+		t.Fatalf("expected StatusSnapshot HostWarnings populated, got %+v", st)
+	}
+
+	fwMgr.mu.Lock()
+	fwMgr.warnings = nil
+	fwMgr.mu.Unlock()
+
+	if err := ag.reconcileAt(context.Background(), t0.Add(hostFirewallCheckInterval+time.Second)); err != nil {
+		t.Fatalf("second reconcileAt: %v", err)
+	}
+	mu.Lock()
+	if gotCheckOK == nil || !*gotCheckOK || len(gotWarnings) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected HostCheckOK=true and empty warnings, got ok=%v warnings=%v", gotCheckOK, gotWarnings)
+	}
+	mu.Unlock()
+}

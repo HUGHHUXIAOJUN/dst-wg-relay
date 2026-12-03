@@ -391,6 +391,122 @@ detect_public_iface() {
   fi
 }
 
+extract_agent_flag() {
+  local flag="$1"
+  local fallback="${2:-}"
+  local i=0
+  while [[ $i -lt ${#AGENT_ARGS[@]} ]]; do
+    local cur="${AGENT_ARGS[$i]}"
+    if [[ "${cur}" == "${flag}" && $((i + 1)) -lt ${#AGENT_ARGS[@]} ]]; then
+      echo "${AGENT_ARGS[$((i + 1))]}"
+      return 0
+    elif [[ "${cur}" == "${flag}="* ]]; then
+      echo "${cur#*=}"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  echo "${fallback}"
+}
+
+sanitize_instance_suffix() {
+  local raw="$1"
+  raw="$(printf '%s' "$raw" | tr -c 'a-zA-Z0-9_-' '-' | sed -E 's/^-+//; s/-+$//')"
+  echo "$raw"
+}
+
+configure_host_firewall() {
+  local pub_iface wg_if wg_p port_start port_end probe_listen probe_port allow_tcp inst_raw inst_san svc_name dropin_dir
+  pub_iface="$(extract_agent_flag "--public-iface" "${DEFAULT_IFACE}")"
+  if [[ -z "${pub_iface}" || "${pub_iface}" == "auto" ]]; then
+    pub_iface="${DEFAULT_IFACE}"
+  fi
+  wg_if="${WG_IFACE}"
+  wg_p="${WG_PORT}"
+  port_start="$(extract_agent_flag "--port-start" "20000")"
+  port_end="$(extract_agent_flag "--port-end" "21000")"
+  probe_listen="$(extract_agent_flag "--probe-listen" ":18080")"
+  probe_port="${probe_listen##*:}"
+  allow_tcp=0
+  if args_has_flag "--allow-tcp" "${AGENT_ARGS[@]}"; then
+    allow_tcp=1
+  fi
+  inst_raw="$(extract_agent_flag "--instance" "${DWR_INSTANCE:-}")"
+  inst_san="$(sanitize_instance_suffix "${inst_raw}")"
+  svc_name="dst-wg-relay-agent"
+  if [[ -n "${inst_san}" ]]; then
+    svc_name="dst-wg-relay-agent-${inst_san}"
+  fi
+
+  # 1. Docker compatibility: allow wg <-> public interface in DOCKER-USER + systemd drop-in.
+  if command -v iptables >/dev/null 2>&1 && iptables -nL DOCKER-USER >/dev/null 2>&1; then
+    echo "    检测到 Docker DOCKER-USER 链，自动配置 ${wg_if} <-> ${pub_iface} 转发放行..."
+    iptables -C DOCKER-USER -i "${wg_if}" -o "${pub_iface}" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -i "${wg_if}" -o "${pub_iface}" -j ACCEPT || true
+    iptables -C DOCKER-USER -i "${pub_iface}" -o "${wg_if}" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -i "${pub_iface}" -o "${wg_if}" -j ACCEPT || true
+    if has_systemd; then
+      dropin_dir="/etc/systemd/system/${svc_name}.service.d"
+      mkdir -p "${dropin_dir}"
+      cat > "${dropin_dir}/docker-forward.conf" <<EOF
+[Unit]
+After=docker.service
+
+[Service]
+ExecStartPre=/bin/sh -c 'iptables -C DOCKER-USER -i ${wg_if} -o ${pub_iface} -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -i ${wg_if} -o ${pub_iface} -j ACCEPT || true'
+ExecStartPre=/bin/sh -c 'iptables -C DOCKER-USER -i ${pub_iface} -o ${wg_if} -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -i ${pub_iface} -o ${wg_if} -j ACCEPT || true'
+EOF
+    fi
+  fi
+
+  # 2. Adapt host inbound firewall (ufw / firewalld / restrictive iptables).
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "^Status: active"; then
+    echo "    检测到已启用 ufw，自动放行节点入站及转发规则..."
+    ufw allow "${wg_p}/udp" >/dev/null 2>&1 || true
+    ufw allow "${port_start}:${port_end}/udp" >/dev/null 2>&1 || true
+    if [[ "${allow_tcp}" -eq 1 ]]; then
+      ufw allow "${port_start}:${port_end}/tcp" >/dev/null 2>&1 || true
+    fi
+    if [[ "${probe_port}" =~ ^[0-9]+$ ]]; then
+      ufw allow "${probe_port}/tcp" >/dev/null 2>&1 || true
+    fi
+    ufw route allow in on "${wg_if}" out on "${pub_iface}" >/dev/null 2>&1 || true
+    ufw route allow in on "${pub_iface}" out on "${wg_if}" >/dev/null 2>&1 || true
+  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    echo "    检测到已启用 firewalld，自动放行节点端口..."
+    firewall-cmd --permanent --add-port="${wg_p}/udp" >/dev/null 2>&1 || true
+    firewall-cmd --permanent --add-port="${port_start}-${port_end}/udp" >/dev/null 2>&1 || true
+    if [[ "${allow_tcp}" -eq 1 ]]; then
+      firewall-cmd --permanent --add-port="${port_start}-${port_end}/tcp" >/dev/null 2>&1 || true
+    fi
+    if [[ "${probe_port}" =~ ^[0-9]+$ ]]; then
+      firewall-cmd --permanent --add-port="${probe_port}/tcp" >/dev/null 2>&1 || true
+    fi
+    firewall-cmd --reload >/dev/null 2>&1 || true
+  elif command -v iptables >/dev/null 2>&1; then
+    local input_dump forward_dump
+    input_dump="$(iptables -S INPUT 2>/dev/null || true)"
+    if printf '%s\n' "${input_dump}" | grep -Eq '^-P INPUT DROP$|^-A INPUT .*-j (DROP|REJECT)$'; then
+      echo "    检测到宿主机 iptables INPUT 含拦截规则，自动前置放行节点端口..."
+      iptables -C INPUT -i "${pub_iface}" -p udp --dport "${wg_p}" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i "${pub_iface}" -p udp --dport "${wg_p}" -j ACCEPT || true
+      iptables -C INPUT -i "${pub_iface}" -p udp --dport "${port_start}:${port_end}" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i "${pub_iface}" -p udp --dport "${port_start}:${port_end}" -j ACCEPT || true
+      if [[ "${allow_tcp}" -eq 1 ]]; then
+        iptables -C INPUT -i "${pub_iface}" -p tcp --dport "${port_start}:${port_end}" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i "${pub_iface}" -p tcp --dport "${port_start}:${port_end}" -j ACCEPT || true
+      fi
+      if [[ "${probe_port}" =~ ^[0-9]+$ ]]; then
+        iptables -C INPUT -i "${pub_iface}" -p tcp --dport "${probe_port}" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i "${pub_iface}" -p tcp --dport "${probe_port}" -j ACCEPT || true
+      fi
+    fi
+    forward_dump="$(iptables -S FORWARD 2>/dev/null || true)"
+    if printf '%s\n' "${forward_dump}" | grep -q '^-P FORWARD DROP$' && ! printf '%s\n' "${forward_dump}" | grep -q 'DOCKER-USER'; then
+      echo "    检测到宿主机 iptables FORWARD 为 DROP，自动前置放行 ${wg_if} <-> ${pub_iface}..."
+      iptables -C FORWARD -i "${wg_if}" -o "${pub_iface}" -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i "${wg_if}" -o "${pub_iface}" -j ACCEPT || true
+      iptables -C FORWARD -i "${pub_iface}" -o "${wg_if}" -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i "${pub_iface}" -o "${wg_if}" -j ACCEPT || true
+    fi
+    if command -v netfilter-persistent >/dev/null 2>&1; then
+      netfilter-persistent save >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
 ARCH="$(detect_arch)"
 install_os_packages
 apply_sysctl
@@ -406,7 +522,8 @@ DEFAULT_IFACE="$(detect_public_iface)"
 TUNNEL_CIDR="$(cidr_network "${WG_ADDR}" || true)"
 PUBLIC_IP_HINT="$(curl -4fsSL --max-time 3 https://api.ipify.org 2>/dev/null || true)"
 
-echo "[5/5] 检查启动与防火墙状态..."
+echo "[5/5] 适配本机防火墙与转发状态..."
+configure_host_firewall
 echo ""
 echo "========================================"
 echo "Linux 中转节点基础初始化完成！"

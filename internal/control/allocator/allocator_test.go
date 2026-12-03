@@ -591,6 +591,33 @@ func TestReachabilitySummaryAndNodeTokenTunnelKick(t *testing.T) {
 		t.Fatalf("expected warning when WGHandshakeOK=false, got %+v", hbWarn.Reachability)
 	}
 
+	// Host firewall diagnostic warning overrides external ok -> status="warning", and clears cleanly.
+	tFalseCheck := false
+	tTrueCheck := true
+	hbHostWarn, err := svc.HeartbeatNode("n-reach", proto.NodeHeartbeatRequest{
+		InstanceID:    "inst_reach",
+		WGHandshakeOK: &tTrue,
+		HostCheckOK:   &tFalseCheck,
+		HostWarnings:  []string{"本机 FORWARD 链拦截了 wg0<->ens3 转发流量"},
+	}, adminCreds("inst_reach"), now.Add(6*time.Second))
+	if err != nil {
+		t.Fatalf("HeartbeatNode host warning: %v", err)
+	}
+	if hbHostWarn.Reachability == nil || hbHostWarn.Reachability.Status != "warning" || len(hbHostWarn.Reachability.HostWarnings) != 1 {
+		t.Fatalf("expected warning status with host_warnings, got %+v", hbHostWarn.Reachability)
+	}
+	hbHostOK, err := svc.HeartbeatNode("n-reach", proto.NodeHeartbeatRequest{
+		InstanceID:   "inst_reach",
+		HostCheckOK:  &tTrueCheck,
+		HostWarnings: nil,
+	}, adminCreds("inst_reach"), now.Add(7*time.Second))
+	if err != nil {
+		t.Fatalf("HeartbeatNode host ok: %v", err)
+	}
+	if hbHostOK.Reachability == nil || hbHostOK.Reachability.Status != "ok" || len(hbHostOK.Reachability.HostWarnings) != 0 {
+		t.Fatalf("expected cleared host_warnings -> ok, got %+v", hbHostOK.Reachability)
+	}
+
 	// Relay node itself can kick tunnel using its X-Node-Token (wrong token rejected).
 	if err := svc.ReleaseTunnelWithNodeToken(allocResp.Tunnel.ID, NodeCreds{NodeToken: "wrong"}, ""); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("expected ErrForbidden for wrong node token, got %v", err)

@@ -21,7 +21,7 @@ func TestRenderSystemdUnitAndWindowsRunCommand(t *testing.T) {
 	for _, want := range []string{
 		"Description=dst-wg-relay agent",
 		"WorkingDirectory=/opt/dst-wg-relay",
-		`Environment="DWR_CONFIG=/etc/dst-wg-relay/relay-agent.json"`,
+		"Environment=DWR_CONFIG=/etc/dst-wg-relay/relay-agent.json",
 		`Environment="DWR_STATE_DIR=/custom/state dir"`,
 		`ExecStart=/opt/dst-wg-relay/relay-agent run --node-id "hk 01" --private`,
 		"Restart=on-failure",

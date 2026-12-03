@@ -48,12 +48,17 @@ jobs:
       - name: Cross-Compile Binaries
         run: |
           mkdir -p build/bin
+          VER="${GITHUB_REF_NAME:-}"
+          if [[ -z "${VER}" || "${VER}" != v* ]]; then
+            VER="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+          fi
+          LDFLAGS="-s -w -X dst-wg-relay/internal/pkg/buildinfo.Version=${VER}"
           for arch in amd64 arm64; do
-            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "build/bin/control-server-linux-${arch}" ./cmd/control-server
-            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "build/bin/relay-agent-linux-${arch}" ./cmd/relay-agent
-            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "build/bin/host-client-linux-${arch}" ./cmd/host-client
+            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o "build/bin/control-server-linux-${arch}" ./cmd/control-server
+            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o "build/bin/relay-agent-linux-${arch}" ./cmd/relay-agent
+            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o "build/bin/host-client-linux-${arch}" ./cmd/host-client
           done
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/bin/host-client-windows-amd64.exe ./cmd/host-client
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o build/bin/host-client-windows-amd64.exe ./cmd/host-client
 
       - name: Download & Verify Official WinDivert 2.2.2 x64
         run: |

@@ -206,7 +206,7 @@ func loadNodesSQL(db *sql.DB, dst map[string]proto.NodeRecord) error {
 		active_tunnels, online, status, idle_timeout_sec, client_offline_ttl_sec,
 		traffic_mode, monthly_traffic_limit_bytes, traffic_stats_json, traffic_exceeded,
 		traffic_reset_seq, traffic_reset_pending, traffic_reset_requested_at,
-		custom_templates_enabled, custom_templates_note, custom_games_json, last_seen_at
+		custom_templates_enabled, custom_templates_note, custom_games_json, agent_version, last_seen_at
 	FROM nodes`)
 	if err != nil {
 		return fmt.Errorf("query nodes: %w", err)
@@ -224,7 +224,7 @@ func loadNodesSQL(db *sql.DB, dst map[string]proto.NodeRecord) error {
 			&n.ActiveTunnels, &online, &n.Status, &n.IdleTimeoutSec, &n.ClientOfflineTTLSec,
 			&n.TrafficMode, &n.MonthlyTrafficLimitBytes, &trJSON, &trExceeded,
 			&n.TrafficResetSeq, &trResetPending, &trReqAt,
-			&customEnabled, &n.CustomTemplatesNote, &customGamesJSON, &lastSeenStr,
+			&customEnabled, &n.CustomTemplatesNote, &customGamesJSON, &n.AgentVersion, &lastSeenStr,
 		); err != nil {
 			return fmt.Errorf("scan node: %w", err)
 		}
@@ -493,8 +493,8 @@ func upsertNodeSQL(tx *sql.Tx, n proto.NodeRecord) error {
 		active_tunnels, online, status, idle_timeout_sec, client_offline_ttl_sec,
 		traffic_mode, monthly_traffic_limit_bytes, traffic_stats_json, traffic_exceeded,
 		traffic_reset_seq, traffic_reset_pending, traffic_reset_requested_at,
-		custom_templates_enabled, custom_templates_note, custom_games_json, last_seen_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		custom_templates_enabled, custom_templates_note, custom_games_json, agent_version, last_seen_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(node_id) DO UPDATE SET
 		instance_id=excluded.instance_id,
 		name=excluded.name,
@@ -530,6 +530,7 @@ func upsertNodeSQL(tx *sql.Tx, n proto.NodeRecord) error {
 		custom_templates_enabled=excluded.custom_templates_enabled,
 		custom_templates_note=excluded.custom_templates_note,
 		custom_games_json=excluded.custom_games_json,
+		agent_version=excluded.agent_version,
 		last_seen_at=excluded.last_seen_at`,
 		n.NodeID, n.InstanceID, n.Name, n.Region, n.PublicIP, int(n.WGPort), n.WGPublicKey, n.TunnelCIDR,
 		int(n.PortRangeStart), int(n.PortRangeEnd), n.MaxTunnels, n.RateLimitMbps, boolToInt(n.AllowTCP), boolToInt(n.AllowEgress), boolToInt(n.IsPrivate),
@@ -537,7 +538,7 @@ func upsertNodeSQL(tx *sql.Tx, n proto.NodeRecord) error {
 		n.ActiveTunnels, boolToInt(n.Online), n.Status, n.IdleTimeoutSec, n.ClientOfflineTTLSec,
 		n.TrafficMode, n.MonthlyTrafficLimitBytes, trJSON, boolToInt(n.TrafficExceeded),
 		n.TrafficResetSeq, boolToInt(n.TrafficResetPending), trReqAt,
-		boolToInt(n.CustomTemplatesEnabled), n.CustomTemplatesNote, cgJSON, formatTimeRFC3339(n.LastSeenAt),
+		boolToInt(n.CustomTemplatesEnabled), n.CustomTemplatesNote, cgJSON, n.AgentVersion, formatTimeRFC3339(n.LastSeenAt),
 	)
 	return err
 }
@@ -602,6 +603,7 @@ func ensureSQLiteColumns(db *sql.DB) error {
 	}{
 		{"nodes", "allow_tcp", "ALTER TABLE nodes ADD COLUMN allow_tcp INTEGER NOT NULL DEFAULT 0;"},
 		{"nodes", "allow_egress", "ALTER TABLE nodes ADD COLUMN allow_egress INTEGER NOT NULL DEFAULT 0;"},
+		{"nodes", "agent_version", "ALTER TABLE nodes ADD COLUMN agent_version TEXT NOT NULL DEFAULT '';"},
 		{"tunnels", "mode", "ALTER TABLE tunnels ADD COLUMN mode TEXT NOT NULL DEFAULT '';"},
 		{"tunnels", "port_protocols_json", "ALTER TABLE tunnels ADD COLUMN port_protocols_json TEXT NOT NULL DEFAULT '';"},
 	}

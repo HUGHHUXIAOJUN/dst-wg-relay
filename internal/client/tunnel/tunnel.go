@@ -66,6 +66,7 @@ func (d *DryRunEngine) Start(ctx context.Context, lease proto.TunnelLease, _ str
 type ClientStatus struct {
 	TunnelID          string          `json:"tunnel_id"`
 	NodeID            string          `json:"node_id"`
+	ControlVersion    string          `json:"control_version,omitempty"`
 	GameID            string          `json:"game_id"`
 	Mode              string          `json:"mode,omitempty"`
 	SessionKey        string          `json:"session_key"`
@@ -201,6 +202,7 @@ func (s *Session) Acquire(ctx context.Context) (proto.TunnelLease, error) {
 	s.status = ClientStatus{
 		TunnelID:          s.lease.ID,
 		NodeID:            s.lease.NodeID,
+		ControlVersion:    strings.TrimSpace(resp.ControlVersion),
 		GameID:            s.lease.GameID,
 		Mode:              s.lease.Mode,
 		SessionKey:        s.lease.SessionKey,

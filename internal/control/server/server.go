@@ -16,12 +16,14 @@ import (
 
 	"dst-wg-relay/internal/control/allocator"
 	"dst-wg-relay/internal/control/auth"
+	"dst-wg-relay/internal/pkg/buildinfo"
 	"dst-wg-relay/internal/pkg/proto"
 	"dst-wg-relay/internal/pkg/pushrpc"
 )
 
 // Options configures the Control Plane HTTP server.
 type Options struct {
+	Version                 string
 	AdminToken              string
 	Auth                    *auth.Service
 	TrustProxy              bool
@@ -34,6 +36,7 @@ type Options struct {
 
 // Server serves HTTP endpoints for relay agents, host clients, and the web portal.
 type Server struct {
+	version       string
 	alloc         *allocator.Service
 	authSvc       *auth.Service
 	adminToken    string
@@ -51,6 +54,10 @@ type Server struct {
 
 // New constructs a configured HTTP handler for Control Plane APIs and active gRPC push.
 func New(alloc *allocator.Service, opts Options) *Server {
+	version := strings.TrimSpace(opts.Version)
+	if version == "" {
+		version = buildinfo.Current()
+	}
 	nowFn := opts.NowFn
 	if nowFn == nil {
 		nowFn = time.Now
@@ -64,6 +71,7 @@ func New(alloc *allocator.Service, opts Options) *Server {
 		probeInterval = defaultReachabilityInterval
 	}
 	s := &Server{
+		version:       version,
 		alloc:         alloc,
 		authSvc:       opts.Auth,
 		adminToken:    opts.AdminToken,
@@ -131,8 +139,9 @@ func (s *Server) registerRoutes() {
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status": "ok",
-		"time":   s.nowFn().UTC(),
+		"status":  "ok",
+		"version": s.version,
+		"time":    s.nowFn().UTC(),
 	})
 }
 
@@ -223,7 +232,10 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	actor := s.resolveActor(r)
 	scope := r.URL.Query().Get("scope")
-	writeJSON(w, http.StatusOK, map[string]any{"nodes": s.alloc.ListNodes(actor, scope, s.nowFn())})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"control_version": s.version,
+		"nodes":           s.alloc.ListNodes(actor, scope, s.nowFn()),
+	})
 }
 
 func (s *Server) handleRegisterNode(w http.ResponseWriter, r *http.Request) {
@@ -238,6 +250,7 @@ func (s *Server) handleRegisterNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.scheduleReachabilityProbe(rec, true)
+	w.Header().Set("X-DWR-Control-Version", s.version)
 	writeJSON(w, http.StatusOK, rec)
 }
 
@@ -333,6 +346,7 @@ func (s *Server) handleAllocateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	resp.ControlVersion = s.version
 	writeJSON(w, http.StatusOK, resp)
 }
 

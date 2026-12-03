@@ -21,6 +21,7 @@ import (
 
 	"dst-wg-relay/internal/client/game/dst"
 	"dst-wg-relay/internal/client/tunnel"
+	"dst-wg-relay/internal/pkg/buildinfo"
 	"dst-wg-relay/internal/pkg/gamespec"
 	"dst-wg-relay/internal/pkg/identity"
 	"dst-wg-relay/internal/pkg/proto"
@@ -31,6 +32,10 @@ const clientAppName = "host-client"
 
 func main() {
 	args := os.Args[1:]
+	if len(args) > 0 && (args[0] == "version" || args[0] == "--version" || args[0] == "-version") {
+		fmt.Printf("host-client %s\n", buildinfo.Current())
+		return
+	}
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
 		case "run":
@@ -97,6 +102,7 @@ func runClient(args []string) {
 	_ = fs.Parse(args)
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger.Info("starting host-client", "version", buildinfo.Current())
 
 	exePath, _ := os.Executable()
 	workDir, _ := os.Getwd()
@@ -369,6 +375,8 @@ func runClient(args []string) {
 		"tunnel_id", lease.ID,
 		"mode", lease.Mode,
 		"node_id", lease.NodeID,
+		"client_version", buildinfo.Current(),
+		"control_version", stSnap.ControlVersion,
 		"public_connect_addr", pubConnect,
 		"all_ports", lease.Ports,
 		"local_ports", stSnap.LocalPorts,
@@ -377,6 +385,12 @@ func runClient(args []string) {
 		"client_wg_ip", lease.ClientWGIP,
 		"session_key", sessionKey,
 	)
+	if stSnap.ControlVersion != "" && !buildinfo.SameVersion(stSnap.ControlVersion, buildinfo.Current()) {
+		logger.Warn("host-client version differs from control-server; download the matching release from the web portal if unexpected behavior occurs",
+			"client_version", buildinfo.Current(),
+			"control_version", stSnap.ControlVersion,
+		)
+	}
 	for i, p := range lease.Ports {
 		protoLabel := "udp"
 		if i < len(lease.PortProtocols) && lease.PortProtocols[i] != "" {
@@ -438,6 +452,7 @@ func runSessionWithCleanup(
 	if err := svcctl.StartLocalControlServer(ctx, stateDir, clientAppName, localTok, func() any {
 		return map[string]any{
 			"running":           true,
+			"version":           buildinfo.Current(),
 			"autostart_enabled": svcctl.IsAutostartEnabled(svcctl.ClientServiceName),
 			"device_id":         clientID.DeviceID,
 			"session":           sess.StatusSnapshot(),
@@ -555,6 +570,7 @@ func printUsage() {
   host-client stop | restart            Stop or restart host client
   host-client service install [flags]   Enable boot autostart (systemd on Linux, HKCU Run on Windows)
   host-client service start|stop|restart|uninstall|status
+  host-client version                   Print build version and exit
 `)
 }
 

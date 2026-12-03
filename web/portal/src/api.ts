@@ -53,6 +53,7 @@ export interface NodeReachability {
 
 export interface RelayNode {
   node_id: string
+  agent_version?: string
   name: string
   region: string
   public_ip: string
@@ -171,9 +172,19 @@ export async function fetchMe(): Promise<AuthUser | null> {
   }
 }
 
-export async function fetchNodes(scope: 'usable' | 'mine' | 'public' = 'usable'): Promise<RelayNode[]> {
-  const data = await requestJSON<{ nodes: RelayNode[] }>(`/api/v1/nodes?scope=${encodeURIComponent(scope)}`)
-  return data.nodes ?? []
+export interface NodesListResponse {
+  controlVersion: string
+  nodes: RelayNode[]
+}
+
+export async function fetchNodes(scope: 'usable' | 'mine' | 'public' = 'usable'): Promise<NodesListResponse> {
+  const data = await requestJSON<{ control_version?: string; nodes?: RelayNode[] }>(
+    `/api/v1/nodes?scope=${encodeURIComponent(scope)}`,
+  )
+  return {
+    controlVersion: (data.control_version || '').trim(),
+    nodes: data.nodes ?? [],
+  }
 }
 
 export async function fetchGames(): Promise<GameProfile[]> {

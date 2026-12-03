@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"dst-wg-relay/internal/pkg/buildinfo"
 	"dst-wg-relay/internal/pkg/identity"
 	"dst-wg-relay/internal/pkg/proto"
 	"dst-wg-relay/internal/pkg/svcctl"
@@ -34,6 +35,10 @@ const relayAppName = "relay-agent"
 
 func main() {
 	args := os.Args[1:]
+	if len(args) > 0 && (args[0] == "version" || args[0] == "--version" || args[0] == "-version") {
+		fmt.Printf("relay-agent %s\n", buildinfo.Current())
+		return
+	}
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
 		case "run":
@@ -119,6 +124,7 @@ func runAgent(args []string) {
 	_ = fs.Parse(args)
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger.Info("starting relay-agent", "version", buildinfo.Current())
 
 	exePath, _ := os.Executable()
 	workDir, _ := os.Getwd()
@@ -367,6 +373,7 @@ func runAgent(args []string) {
 		Node: proto.NodeRegisterRequest{
 			NodeID:                   *nodeID,
 			InstanceID:               instanceID,
+			AgentVersion:             buildinfo.Current(),
 			Name:                     *nodeName,
 			Region:                   resolvedRegion,
 			PublicIP:                 *publicIP,
@@ -415,6 +422,7 @@ func runAgent(args []string) {
 		st := ag.StatusSnapshot()
 		return map[string]any{
 			"running":           true,
+			"version":           buildinfo.Current(),
 			"instance":          instName,
 			"service_name":      serviceName,
 			"wg_iface":          *wgIface,
@@ -883,6 +891,7 @@ func printUsage() {
                                         Kick specified room(s) or all rooms hosted by this node
   relay-agent service install [flags]   Install systemd (Linux) or Run autostart (Windows)
   relay-agent service start|stop|restart|uninstall|status [--instance name]
+  relay-agent version                   Print build version and exit
 `)
 }
 

@@ -244,6 +244,7 @@ func (s *Service) RegisterNode(req proto.NodeRegisterRequest, creds NodeCreds, n
 		rec := proto.NodeRecord{
 			NodeID:                   req.NodeID,
 			InstanceID:               instID,
+			AgentVersion:             strings.TrimSpace(req.AgentVersion),
 			Name:                     req.Name,
 			Region:                   req.Region,
 			PublicIP:                 req.PublicIP,
@@ -975,6 +976,7 @@ func (s *Service) ListNodes(actor auth.Actor, scope string, now time.Time) []pro
 		cloned := node.Clone()
 		out = append(out, proto.NodePublicView{
 			NodeID:                   cloned.NodeID,
+			AgentVersion:             cloned.AgentVersion,
 			Name:                     cloned.Name,
 			Region:                   cloned.Region,
 			PublicIP:                 cloned.PublicIP,

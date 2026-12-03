@@ -115,6 +115,7 @@ func (r *NodeReachability) Clone() *NodeReachability {
 type NodeRegisterRequest struct {
 	NodeID                   string          `json:"node_id"`
 	InstanceID               string          `json:"instance_id,omitempty"`
+	AgentVersion             string          `json:"agent_version,omitempty"`
 	Name                     string          `json:"name"`
 	Region                   string          `json:"region"`
 	PublicIP                 string          `json:"public_ip"`
@@ -185,6 +186,7 @@ func (r NodeRegisterRequest) Validate() error {
 type NodeRecord struct {
 	NodeID                   string            `json:"node_id"`
 	InstanceID               string            `json:"instance_id,omitempty"`
+	AgentVersion             string            `json:"agent_version,omitempty"`
 	Name                     string            `json:"name"`
 	Region                   string            `json:"region"`
 	PublicIP                 string            `json:"public_ip"`
@@ -247,6 +249,7 @@ func (n NodeRecord) Clone() NodeRecord {
 // NodePublicView exposes safe node status for the portal and clients without leaking secrets.
 type NodePublicView struct {
 	NodeID                   string            `json:"node_id"`
+	AgentVersion             string            `json:"agent_version,omitempty"`
 	Name                     string            `json:"name"`
 	Region                   string            `json:"region"`
 	PublicIP                 string            `json:"public_ip"`
@@ -352,6 +355,7 @@ type AllocateTunnelResponse struct {
 	Tunnel               TunnelLease   `json:"tunnel"`
 	GameSpec             gamespec.Spec `json:"game_spec,omitempty"`
 	ControlToken         string        `json:"control_token,omitempty"`
+	ControlVersion       string        `json:"control_version,omitempty"`
 	HeartbeatIntervalSec int           `json:"heartbeat_interval_sec"`
 }
 

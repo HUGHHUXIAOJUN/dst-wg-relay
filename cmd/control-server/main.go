@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -19,9 +20,15 @@ import (
 	"dst-wg-relay/internal/control/auth"
 	"dst-wg-relay/internal/control/server"
 	"dst-wg-relay/internal/control/store"
+	"dst-wg-relay/internal/pkg/buildinfo"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "version" {
+		fmt.Printf("control-server %s\n", buildinfo.Current())
+		return
+	}
+	versionFlag := flag.Bool("version", false, "Print version and exit")
 	configPathFlag := flag.String("config", envOr("DWR_CONFIG", ""), "Optional JSON config path (auto-loads control-server.json / /etc/dst-wg-relay/control-server.json)")
 	listen := flag.String("listen", envOr("DWR_LISTEN", ":8080"), "HTTP + HTTP/2 h2c (gRPC push) listen address")
 	grpcListen := flag.String("grpc-listen", envOr("DWR_GRPC_LISTEN", ""), "Optional dedicated TCP listen address for pure gRPC push (e.g. :9090)")
@@ -37,6 +44,10 @@ func main() {
 	maxPerUser := flag.Int("max-tunnels-per-user", 2, "Maximum concurrent active tunnels per user")
 	maxPerIP := flag.Int("max-tunnels-per-ip", 2, "Maximum concurrent active tunnels per source public IP")
 	flag.Parse()
+	if *versionFlag {
+		fmt.Printf("control-server %s\n", buildinfo.Current())
+		return
+	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -104,6 +115,7 @@ func main() {
 	}
 
 	srv := server.New(alloc, server.Options{
+		Version:                 buildinfo.Current(),
 		AdminToken:              *adminToken,
 		Auth:                    authSvc,
 		TrustProxy:              *trustProxy,
@@ -154,7 +166,7 @@ func main() {
 	}()
 
 	go func() {
-		logger.Info("control-server listening (HTTP + gRPC push)", "addr", *listen, "state_file", *dataPath)
+		logger.Info("control-server listening (HTTP + gRPC push)", "version", buildinfo.Current(), "addr", *listen, "state_file", *dataPath)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Error("http server error", "err", err)
 			cancel()

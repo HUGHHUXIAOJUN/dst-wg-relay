@@ -30,6 +30,7 @@ func TestSQLiteStoreRoundTripAndJSONMigration(t *testing.T) {
 		st.Nodes["n1"] = proto.NodeRecord{
 			NodeID:         "n1",
 			InstanceID:     "inst_1",
+			AgentVersion:   "v0.1.1",
 			Name:           "Node 1",
 			Region:         "GZ",
 			PublicIP:       "1.95.127.5",
@@ -95,8 +96,8 @@ func TestSQLiteStoreRoundTripAndJSONMigration(t *testing.T) {
 	if snap.Users["alice"].EnrollToken != "enr_alice" || snap.EnrollTokens["enr_alice"] != "alice" {
 		t.Fatalf("expected user & enroll token persisted, got users=%+v enrolls=%+v", snap.Users, snap.EnrollTokens)
 	}
-	if len(snap.Nodes["n1"].CustomGames) != 1 || snap.Nodes["n1"].CustomGames[0].ID != "mc" || !snap.Nodes["n1"].AllowTCP || !snap.Nodes["n1"].AllowEgress {
-		t.Fatalf("expected node custom games, allow_tcp & allow_egress persisted, got %+v", snap.Nodes["n1"])
+	if len(snap.Nodes["n1"].CustomGames) != 1 || snap.Nodes["n1"].CustomGames[0].ID != "mc" || !snap.Nodes["n1"].AllowTCP || !snap.Nodes["n1"].AllowEgress || snap.Nodes["n1"].AgentVersion != "v0.1.1" {
+		t.Fatalf("expected node custom games, allow_tcp, allow_egress & agent_version persisted, got %+v", snap.Nodes["n1"])
 	}
 	if len(snap.Tunnels["tun_1"].Ports) != 2 || snap.Tunnels["tun_1"].Mode != proto.TunnelModePortForward || len(snap.Tunnels["tun_1"].PortProtocols) != 2 || snap.Tunnels["tun_1"].PortProtocols[0] != "tcp" || snap.LoginGuards["user:alice"].Failures != 2 {
 		t.Fatalf("expected tunnel and login guard persisted, got tuns=%+v guards=%+v", snap.Tunnels, snap.LoginGuards)

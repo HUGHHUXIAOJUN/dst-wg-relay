@@ -51,8 +51,17 @@ function toggleTheme() {
 }
 
 const currentUser = ref<AuthUser | null>(null)
+const controlVersion = ref('')
 const nodeScope = ref<'usable' | 'mine' | 'public'>('usable')
 const nodes = ref<RelayNode[]>([])
+
+const releaseTagURL = computed(() => {
+  const ver = controlVersion.value.trim()
+  if (ver && ver.toLowerCase() !== 'dev') {
+    return `${GITHUB_REPO_URL}/releases/tag/${encodeURIComponent(ver)}`
+  }
+  return `${GITHUB_REPO_URL}/releases/latest`
+})
 const games = ref<GameProfile[]>([])
 const tunnels = ref<TunnelLease[]>([])
 
@@ -494,11 +503,13 @@ async function refreshAll() {
     const me = await fetchMe()
     currentUser.value = me
     const scope = me ? nodeScope.value : 'public'
-    const [nodeList, gameList, tunnelList] = await Promise.all([
+    const [nodeResult, gameList, tunnelList] = await Promise.all([
       fetchNodes(scope),
       games.value.length === 0 ? fetchGames() : Promise.resolve(games.value),
       fetchTunnels(),
     ])
+    const nodeList = nodeResult.nodes
+    controlVersion.value = nodeResult.controlVersion
     const activeIds = new Set(nodeList.map((n) => n.node_id))
     for (const id of Object.keys(userToRelayMs.value)) {
       if (!activeIds.has(id)) {
@@ -663,6 +674,46 @@ function nodeStatusBadge(node: RelayNode): { label: string; cls: string } {
   return { label: '在线', cls: 'badge-ok' }
 }
 
+function canonicalVersion(v?: string): string {
+  return (v || '').trim().replace(/^v/i, '').toLowerCase()
+}
+
+function isSameReleaseVersion(a?: string, b?: string): boolean {
+  const na = canonicalVersion(a)
+  const nb = canonicalVersion(b)
+  return Boolean(na && nb && na === nb)
+}
+
+function nodeVersionBadge(node: RelayNode): { label: string; cls: string; title: string; mismatch: boolean } {
+  const agentVer = (node.agent_version || '').trim()
+  const ctrlVer = controlVersion.value.trim()
+  if (!agentVer) {
+    const suspectLegacy = Boolean(ctrlVer && ctrlVer.toLowerCase() !== 'dev')
+    return {
+      label: '未上报版本',
+      cls: suspectLegacy ? 'badge-warn' : 'badge-public',
+      title: suspectLegacy
+        ? `该节点未上报版本号（可能是旧版 relay-agent），建议同步升级到 ${ctrlVer}`
+        : '该节点未上报版本号',
+      mismatch: suspectLegacy,
+    }
+  }
+  if (!ctrlVer || isSameReleaseVersion(agentVer, ctrlVer)) {
+    return {
+      label: ctrlVer ? `${agentVer} (与面板一致)` : agentVer,
+      cls: 'badge-ok',
+      title: ctrlVer ? `节点版本 ${agentVer} 与当前控制面 ${ctrlVer} 一致` : `节点版本 ${agentVer}`,
+      mismatch: false,
+    }
+  }
+  return {
+    label: `${agentVer} (面板 ${ctrlVer})`,
+    cls: 'badge-warn',
+    title: `节点当前运行 ${agentVer}，与控制面 ${ctrlVer} 不一致，建议节点端同步升级`,
+    mismatch: true,
+  }
+}
+
 function nodeReachabilityBadge(node: RelayNode): { label: string; cls: string; title: string } | null {
   if (!node.online || node.status === 'offline') {
     return null
@@ -779,6 +830,17 @@ onMounted(() => {
           {{ backendOnline ? '控制面在线' : '未连接控制面 (本地预览)' }}
         </span>
         <a
+          v-if="backendOnline && controlVersion"
+          :href="releaseTagURL"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="badge badge-public mono"
+          style="text-decoration: none"
+          :title="`当前控制面板版本：${controlVersion}；建议节点端与客户端下载同版本安装包`"
+        >
+          版本 {{ controlVersion }}
+        </a>
+        <a
           class="btn"
           :href="GITHUB_REPO_URL"
           target="_blank"
@@ -866,6 +928,9 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
         <span class="mono">51820/udp</span>（WireGuard 隧道）、
         <span class="mono">{{ cmdPortStart || 20000 }}-{{ cmdPortEnd || 21000 }}/{{ cmdAllowTCP ? 'udp+tcp' : 'udp' }}</span>（{{ cmdAllowTCP ? '游戏与TCP/Web公网端口池' : '游戏公网端口池' }}）、
         <span class="mono">18080/tcp</span>（或反向代理 <span class="mono">443/tcp</span>，用于延迟探测）；并保持默认出站放行。
+        <span v-if="controlVersion">
+          · 建议使用与当前控制面一致的节点端版本 <span class="mono">{{ controlVersion }}</span>。
+        </span>
       </div>
 
       <div v-if="showCmdBuilder" class="info-divider" style="margin-top: 12px; padding-top: 12px">
@@ -1050,6 +1115,13 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
                   >
                     {{ nodeReachabilityBadge(node)!.label }}
                   </span>
+                  <span
+                    v-if="node.online && nodeVersionBadge(node).mismatch"
+                    class="badge badge-warn"
+                    :title="nodeVersionBadge(node).title"
+                  >
+                    {{ node.agent_version ? `版本 ${node.agent_version}` : '版本未上报' }}
+                  </span>
                 </div>
               </td>
               <td style="text-align: center; width: 96px; white-space: nowrap">
@@ -1118,6 +1190,12 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
           <div class="detail-box">
             <div style="font-weight: 600; margin-bottom: 4px">基础与容量信息</div>
             <div>节点 ID：<span class="mono">{{ selectedNode.node_id }}</span></div>
+            <div>
+              节点版本：
+              <span :class="['badge', nodeVersionBadge(selectedNode).cls]" :title="nodeVersionBadge(selectedNode).title">
+                {{ nodeVersionBadge(selectedNode).label }}
+              </span>
+            </div>
             <div>区域位置：<strong>{{ selectedNode.region || '未设置' }}</strong></div>
             <div>公网入口：<span class="mono">{{ selectedNode.public_ip }}</span></div>
             <div>开放端口池：<span class="mono">{{ selectedNode.port_range_start }}-{{ selectedNode.port_range_end }}</span></div>
@@ -1260,6 +1338,10 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
                 </button>
               </template>
             </div>
+          </div>
+          <div v-if="controlVersion" style="font-size: 12px; color: var(--muted); margin-bottom: 8px">
+            版本配套提示：当前控制面版本为 <span class="mono">{{ controlVersion }}</span>，建议使用同版本
+            <span class="mono">host-client</span>（<a :href="releaseTagURL" target="_blank" rel="noopener noreferrer" style="color: var(--accent)">前往 Releases 下载</a>）。
           </div>
           <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px">
             <button :class="['btn', clientMode === 'game_dst' ? 'btn-active' : '']" @click="clientMode = 'game_dst'">
@@ -1521,12 +1603,15 @@ go run ./cmd/relay-agent run --control http://127.0.0.1:8080 --enroll-token dev-
         color: var(--muted);
       "
     >
-      <span>DST-WG-Relay · 开源游戏联机穿透与公益中转系统</span>
+      <span>
+        DST-WG-Relay · 开源游戏联机穿透与公益中转系统
+        <template v-if="controlVersion"> · 控制面 <span class="mono">{{ controlVersion }}</span></template>
+      </span>
       <div style="display: flex; flex-wrap: wrap; gap: 14px">
         <a :href="GITHUB_REPO_URL" target="_blank" rel="noopener noreferrer" style="color: var(--accent); text-decoration: none">
           GitHub 仓库
         </a>
-        <a :href="`${GITHUB_REPO_URL}/releases/latest`" target="_blank" rel="noopener noreferrer" style="color: var(--accent); text-decoration: none">
+        <a :href="releaseTagURL" target="_blank" rel="noopener noreferrer" style="color: var(--accent); text-decoration: none">
           下载安装包 (Releases)
         </a>
         <a :href="`${GITHUB_REPO_URL}/blob/main/docs/DEPLOYMENT.md`" target="_blank" rel="noopener noreferrer" style="color: var(--accent); text-decoration: none">

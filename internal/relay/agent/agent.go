@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"dst-wg-relay/internal/pkg/buildinfo"
 	"dst-wg-relay/internal/pkg/gamespec"
 	"dst-wg-relay/internal/pkg/proto"
 	"dst-wg-relay/internal/pkg/pushrpc"
@@ -65,6 +66,8 @@ type Config struct {
 // RuntimeStatus summarizes current node health for `relay-agent status`.
 type RuntimeStatus struct {
 	ControlURL             string                  `json:"control_url,omitempty"`
+	AgentVersion           string                  `json:"agent_version,omitempty"`
+	ControlVersion         string                  `json:"control_version,omitempty"`
 	NodeID                 string                  `json:"node_id"`
 	InstanceID             string                  `json:"instance_id"`
 	IsPrivate              bool                    `json:"is_private"`
@@ -155,6 +158,9 @@ func New(cfg Config, wgMgr wg.Manager, nftMgr nft.Manager, qosMgr qos.Manager) *
 	if cfg.Node.NodeToken == "" && cfg.NodeToken != "" {
 		cfg.Node.NodeToken = cfg.NodeToken
 	}
+	if strings.TrimSpace(cfg.Node.AgentVersion) == "" {
+		cfg.Node.AgentVersion = buildinfo.Current()
+	}
 
 	if cfg.TemplateLoader != nil {
 		enabled, note, custom, _ := cfg.TemplateLoader.Snapshot()
@@ -175,6 +181,7 @@ func New(cfg Config, wgMgr wg.Manager, nftMgr nft.Manager, qosMgr qos.Manager) *
 		peerActivity: make(map[string]peerActivity),
 		status: RuntimeStatus{
 			ControlURL:             cfg.ControlURL,
+			AgentVersion:           cfg.Node.AgentVersion,
 			NodeID:                 cfg.Node.NodeID,
 			InstanceID:             cfg.Node.InstanceID,
 			IsPrivate:              cfg.Node.IsPrivate,
@@ -771,13 +778,24 @@ func (a *Agent) registerNode(ctx context.Context) error {
 	a.status.Registered = true
 	a.status.LastError = ""
 	a.statusMu.Unlock()
+	a.statusMu.RLock()
+	ctrlVer := a.status.ControlVersion
+	a.statusMu.RUnlock()
 	a.cfg.Logger.Info("registered node with control plane",
 		"node_id", a.cfg.Node.NodeID,
+		"agent_version", a.cfg.Node.AgentVersion,
+		"control_version", ctrlVer,
 		"region", a.cfg.Node.Region,
 		"private", a.cfg.Node.IsPrivate,
 		"idle_timeout_sec", a.cfg.Node.IdleTimeoutSec,
 		"custom_templates", a.cfg.Node.CustomTemplatesEnabled,
 	)
+	if ctrlVer != "" && !buildinfo.SameVersion(ctrlVer, a.cfg.Node.AgentVersion) {
+		a.cfg.Logger.Warn("relay-agent version differs from control-server; upgrade to match control plane if unexpected behavior occurs",
+			"agent_version", a.cfg.Node.AgentVersion,
+			"control_version", ctrlVer,
+		)
+	}
 	return nil
 }
 
@@ -905,6 +923,12 @@ func (a *Agent) doJSON(ctx context.Context, method, path string, reqBody any, re
 		return err
 	}
 	defer resp.Body.Close()
+
+	if ctrlVer := strings.TrimSpace(resp.Header.Get("X-DWR-Control-Version")); ctrlVer != "" {
+		a.statusMu.Lock()
+		a.status.ControlVersion = ctrlVer
+		a.statusMu.Unlock()
+	}
 
 	if resp.StatusCode >= 300 {
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))

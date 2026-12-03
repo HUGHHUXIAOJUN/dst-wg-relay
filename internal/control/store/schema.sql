@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     custom_templates_enabled INTEGER NOT NULL DEFAULT 0,
     custom_templates_note TEXT NOT NULL DEFAULT '',
     custom_games_json TEXT NOT NULL DEFAULT '',
+    agent_version TEXT NOT NULL DEFAULT '',
     last_seen_at TEXT NOT NULL
 );
 

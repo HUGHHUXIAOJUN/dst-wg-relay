@@ -773,3 +773,95 @@ func TestTunnelHeartbeatAuthAndSourceIPHTTP(t *testing.T) {
 		t.Fatalf("expected 200 renewed heartbeat, status=%d resp=%+v", okResp.StatusCode, hbOut)
 	}
 }
+
+func TestVersionReportingAcrossEndpoints(t *testing.T) {
+	st, err := store.NewJSONStore("")
+	if err != nil {
+		t.Fatalf("NewJSONStore: %v", err)
+	}
+	now := time.Date(2026, 12, 3, 7, 0, 0, 0, time.UTC)
+	alloc := allocator.New(st, allocator.DefaultConfig())
+	srv := New(alloc, Options{
+		Version:    "v0.1.1",
+		AdminToken: "secret-token",
+		NowFn:      func() time.Time { return now },
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. /healthz exposes server version.
+	hzResp, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("get /healthz: %v", err)
+	}
+	var hzPayload struct {
+		Status  string `json:"status"`
+		Version string `json:"version"`
+	}
+	_ = json.NewDecoder(hzResp.Body).Decode(&hzPayload)
+	_ = hzResp.Body.Close()
+	if hzResp.StatusCode != http.StatusOK || hzPayload.Status != "ok" || hzPayload.Version != "v0.1.1" {
+		t.Fatalf("unexpected /healthz payload: status=%d body=%+v", hzResp.StatusCode, hzPayload)
+	}
+
+	// 2. Register node reports agent_version and receives X-DWR-Control-Version header.
+	nodeKP, _ := wgkey.GenerateKeyPair()
+	regBody, _ := json.Marshal(proto.NodeRegisterRequest{
+		NodeID:         "ver-node",
+		AgentVersion:   "v0.1.0",
+		Name:           "Version Node",
+		Region:         "GZ",
+		PublicIP:       "203.0.113.77",
+		WGPort:         51820,
+		WGPublicKey:    nodeKP.PublicKey,
+		TunnelCIDR:     "10.66.0.0/24",
+		PortRangeStart: 20000,
+		PortRangeEnd:   20020,
+		MaxTunnels:     5,
+	})
+	regReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/nodes/register", bytes.NewReader(regBody))
+	regReq.Header.Set("Content-Type", "application/json")
+	regReq.Header.Set("Authorization", "Bearer secret-token")
+	regResp, err := http.DefaultClient.Do(regReq)
+	if err != nil {
+		t.Fatalf("post register: %v", err)
+	}
+	ctrlHeader := regResp.Header.Get("X-DWR-Control-Version")
+	var regOut proto.NodeRecord
+	_ = json.NewDecoder(regResp.Body).Decode(&regOut)
+	_ = regResp.Body.Close()
+	if regResp.StatusCode != http.StatusOK || ctrlHeader != "v0.1.1" || regOut.AgentVersion != "v0.1.0" {
+		t.Fatalf("unexpected register response: status=%d header=%q rec=%+v", regResp.StatusCode, ctrlHeader, regOut)
+	}
+
+	// 3. /api/v1/nodes exposes control_version + per-node agent_version.
+	listResp, err := http.Get(ts.URL + "/api/v1/nodes")
+	if err != nil {
+		t.Fatalf("get /api/v1/nodes: %v", err)
+	}
+	var listPayload struct {
+		ControlVersion string                 `json:"control_version"`
+		Nodes          []proto.NodePublicView `json:"nodes"`
+	}
+	_ = json.NewDecoder(listResp.Body).Decode(&listPayload)
+	_ = listResp.Body.Close()
+	if listPayload.ControlVersion != "v0.1.1" || len(listPayload.Nodes) != 1 || listPayload.Nodes[0].AgentVersion != "v0.1.0" {
+		t.Fatalf("unexpected /api/v1/nodes payload: %+v", listPayload)
+	}
+
+	// 4. /api/v1/tunnels/allocate returns control_version.
+	cKP, _ := wgkey.GenerateKeyPair()
+	allocBody, _ := json.Marshal(proto.AllocateTunnelRequest{
+		UserID: "u1", NodeID: "ver-node", GameID: "dst", ClientPublicKey: cKP.PublicKey,
+	})
+	allocResp, err := http.Post(ts.URL+"/api/v1/tunnels/allocate", "application/json", bytes.NewReader(allocBody))
+	if err != nil {
+		t.Fatalf("post allocate: %v", err)
+	}
+	var allocOut proto.AllocateTunnelResponse
+	_ = json.NewDecoder(allocResp.Body).Decode(&allocOut)
+	_ = allocResp.Body.Close()
+	if allocResp.StatusCode != http.StatusOK || allocOut.ControlVersion != "v0.1.1" {
+		t.Fatalf("unexpected allocate response: status=%d body=%+v", allocResp.StatusCode, allocOut)
+	}
+}

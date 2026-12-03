@@ -441,7 +441,7 @@ if [[ "${INIT_ONLY}" -eq 0 && ${#AGENT_ARGS[@]} -gt 0 ]] && (args_has_flag "--co
     "${INSTALL_DIR}/relay-agent" service install "${RUN_ARGS[@]}"
     echo ""
     echo "常用管理命令："
-    echo "  relay-agent status"
+    echo "  sudo relay-agent status"
     echo "  sudo relay-agent kick --all"
     echo "  sudo relay-agent service restart"
   else

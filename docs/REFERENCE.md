@@ -129,7 +129,7 @@
 | `--nft-table` | `DWR_NFT_TABLE` | `nft_table` | `string` (`""`) | 覆盖 `nftables` 表名（默认按 `dst_relay`、`dst_relay_<instance>` 或 `dst_relay_<wg>` 推导） |
 | `--control` | `DWR_CONTROL_URL` | `control` | `string` (`"http://127.0.0.1:8080"`) | 控制面基础 URL |
 | `--enroll-token` / `--admin-token` | `DWR_ENROLL_TOKEN` / `DWR_ADMIN_TOKEN` | `enroll_token` / `admin_token` | `string` (`"dev-admin-secret"`) | 节点注册接入凭证（从控制面注册登录后获取个人 `EnrollToken`，或管理员 Token） |
-| `--state-dir` | `DWR_STATE_DIR` | `state_dir` | `string` (OS 默认) | 持久化节点密钥 `node_token`、流量累计与本地控制端坐标目录（默认调用 `os.UserConfigDir()`：Linux 通常为 `~/.config/dst-wg-relay`、root 为 `/root/.config/dst-wg-relay`；`systemd` 示例中显式设为 `/var/lib/dst-wg-relay`） |
+| `--state-dir` | `DWR_STATE_DIR` | `state_dir` | `string` (OS 默认) | 持久化节点密钥 `node_token`、流量累计与本地控制端坐标目录（Linux root / `systemd` 默认固定为 `/var/lib/dst-wg-relay`，非 root 用户默认调用 `os.UserConfigDir()` 即 `~/.config/dst-wg-relay`） |
 | `--node-id` | `DWR_NODE_ID` | `node_id` | `string` (`"relay-01"`) | 全控制面唯一的节点 ID |
 | `--name` | `DWR_NODE_NAME` | `name` | `string` (`"公益测试节点 01"`) | Web 面板展示名称 |
 | `--region` | `DWR_REGION` | `region` | `string` (`"auto"`) | 节点地域/运营商标签；`"auto"` 会通过 `ip-api.com` / `ipinfo.io` 多源探测（各 5s 超时并补测 1 次，全失败显示 `"超时"`） |
@@ -197,7 +197,7 @@
 | `--config` | `DWR_CONFIG` | — | `string` (`""`) | 显式指定 JSON 预设文件 |
 | `--control` | `DWR_CONTROL_URL` | `control` | `string` (`"http://127.0.0.1:8080"`) | 控制面基础 URL |
 | `--token` | `DWR_TOKEN` | `token` | `string` (`""`) | 用户/节点凭证（连接启用 `--private` 的私有节点时必填） |
-| `--state-dir` | `DWR_STATE_DIR` | `state_dir` | `string` (OS 默认) | 持久化客户端 X25519 设备密钥对目录（保证 `3.2` 幂等重连复用原端口） |
+| `--state-dir` | `DWR_STATE_DIR` | `state_dir` | `string` (OS 默认) | 持久化客户端 X25519 设备密钥对与本地控制端坐标目录（保证 `3.2` 幂等重连复用原端口；Linux root / `systemd` 默认为 `/var/lib/dst-wg-relay`） |
 | `--user` | `DWR_USER` | `user` | `string` (`"host-<主机名>"`) | 客户端/开服者标识 ID |
 | `--node` | `DWR_NODE` | `node` | `string` (`""`) | 指定目标中转节点 ID（留空则自动选择第一个在线公共节点） |
 | `--netns` | `DWR_NETNS` | `netns` | `string` (`"dstns"`) | **仅 Linux 游戏模式使用**：自动创建并挂载 `wg-dst` 网卡的隔离网络命名空间名 |

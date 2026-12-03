@@ -10,9 +10,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"dst-wg-relay/internal/pkg/wgkey"
 )
+
+const linuxRootStateDir = "/var/lib/dst-wg-relay"
 
 // ClientIdentity persists the host-client's WireGuard keypair across restarts (3.2 deduplication).
 type ClientIdentity struct {
@@ -35,11 +38,25 @@ type RelayRuntime struct {
 }
 
 // DefaultStateDir returns a writable directory for persistent relay/client state files.
+// On Linux, root processes (including systemd units without $HOME and sudo commands)
+// always share /var/lib/dst-wg-relay so daemon and CLI invocations agree on one path.
 func DefaultStateDir() string {
-	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+	return resolveDefaultStateDir(runtime.GOOS, os.Geteuid(), os.UserConfigDir, os.UserHomeDir)
+}
+
+func resolveDefaultStateDir(
+	goos string,
+	euid int,
+	userConfigDir func() (string, error),
+	userHomeDir func() (string, error),
+) string {
+	if goos == "linux" && euid == 0 {
+		return linuxRootStateDir
+	}
+	if cfgDir, err := userConfigDir(); err == nil && cfgDir != "" {
 		return filepath.Join(cfgDir, "dst-wg-relay")
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
+	if home, err := userHomeDir(); err == nil && home != "" {
 		return filepath.Join(home, ".dst-wg-relay")
 	}
 	return filepath.Join(".", ".dst-wg-relay")

@@ -434,26 +434,12 @@ func handleStatusCmd(args []string) {
 
 	instName := sanitizeInstance(*instance)
 	appName, serviceName := resolveInstanceNames(instName)
-	autostart := svcctl.IsAutostartEnabled(serviceName)
-	payload, running, err := svcctl.QueryLocalStatus(*stateDir, appName)
+	payload, liveEndpoint, err := svcctl.InspectRuntime(*stateDir, appName, serviceName)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "status query error: %v\n", err)
 		os.Exit(1)
 	}
-	if !running {
-		out := map[string]any{
-			"running":           false,
-			"instance":          instName,
-			"service_name":      serviceName,
-			"autostart_enabled": autostart,
-		}
-		raw, _ := json.MarshalIndent(out, "", "  ")
-		fmt.Println(string(raw))
-		return
-	}
-	payload["autostart_enabled"] = autostart
-	payload["service_name"] = serviceName
-	if instName != "" {
+	if !liveEndpoint || instName != "" {
 		payload["instance"] = instName
 	}
 	raw, _ := json.MarshalIndent(payload, "", "  ")
@@ -846,6 +832,10 @@ func handleServiceCmd(args []string) {
 			Description: desc,
 			ExecPath:    exe,
 			Args:        runArgs,
+			Env: svcctl.CollectServiceEnv(args[1:], map[string]string{
+				"state-dir": "DWR_STATE_DIR",
+				"config":    "DWR_CONFIG",
+			}),
 		}); err != nil {
 			fmt.Fprintf(os.Stderr, "install service failed: %v\n", err)
 			os.Exit(1)

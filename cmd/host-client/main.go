@@ -455,26 +455,17 @@ func handleStatusCmd(args []string) {
 	stateDir := fs.String("state-dir", envOr("DWR_STATE_DIR", identity.DefaultStateDir()), "State directory")
 	_ = fs.Parse(args)
 
-	autostart := svcctl.IsAutostartEnabled(svcctl.ClientServiceName)
-	payload, running, err := svcctl.QueryLocalStatus(*stateDir, clientAppName)
+	payload, liveEndpoint, err := svcctl.InspectRuntime(*stateDir, clientAppName, svcctl.ClientServiceName)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "status query error: %v\n", err)
 		os.Exit(1)
 	}
-	if !running {
-		out := map[string]any{
-			"running":           false,
-			"autostart_enabled": autostart,
-		}
+	if !liveEndpoint && payload["running"] == false {
 		if id, idErr := identity.LoadOrCreateClient(*stateDir); idErr == nil {
-			out["device_id"] = id.DeviceID
-			out["client_public_key"] = id.KeyPair.PublicKey
+			payload["device_id"] = id.DeviceID
+			payload["client_public_key"] = id.KeyPair.PublicKey
 		}
-		raw, _ := json.MarshalIndent(out, "", "  ")
-		fmt.Println(string(raw))
-		return
 	}
-	payload["autostart_enabled"] = autostart
 	raw, _ := json.MarshalIndent(payload, "", "  ")
 	fmt.Println(string(raw))
 }
@@ -514,6 +505,10 @@ func handleServiceCmd(args []string) {
 			Description: "dst-wg-relay Host Client",
 			ExecPath:    exe,
 			Args:        runArgs,
+			Env: svcctl.CollectServiceEnv(args[1:], map[string]string{
+				"state-dir": "DWR_STATE_DIR",
+				"config":    "DWR_CONFIG",
+			}),
 		}); err != nil {
 			fmt.Fprintf(os.Stderr, "install autostart failed: %v\n", err)
 			os.Exit(1)

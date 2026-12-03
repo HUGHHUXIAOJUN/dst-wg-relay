@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
@@ -28,6 +29,7 @@ type Spec struct {
 	ExecPath    string
 	Args        []string
 	WorkDir     string
+	Env         map[string]string
 }
 
 // LocalEndpoint records where a running local agent/client exposes /status and /stop.
@@ -97,6 +99,89 @@ func QueryLocalStatus(stateDir, appName string) (map[string]any, bool, error) {
 		return nil, false, err
 	}
 	return payload, true, nil
+}
+
+// InspectRuntime gathers live local endpoint status together with OS autostart/systemd state.
+// liveEndpoint indicates whether the local HTTP control endpoint responded directly.
+func InspectRuntime(stateDir, appName, serviceName string) (payload map[string]any, liveEndpoint bool, err error) {
+	return inspectRuntimeWith(stateDir, appName, serviceName, IsAutostartEnabled, IsServiceActive, runtime.GOOS, os.Geteuid())
+}
+
+func inspectRuntimeWith(
+	stateDir, appName, serviceName string,
+	autostartFn, activeFn func(string) bool,
+	goos string,
+	euid int,
+) (map[string]any, bool, error) {
+	autostart := autostartFn(serviceName)
+	systemdActive := activeFn(serviceName)
+	payload, running, err := QueryLocalStatus(stateDir, appName)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) && systemdActive {
+			running = false
+			err = nil
+		} else {
+			return nil, false, err
+		}
+	}
+	if !running {
+		out := map[string]any{
+			"running":           systemdActive,
+			"service_name":      serviceName,
+			"state_dir":         stateDir,
+			"autostart_enabled": autostart,
+		}
+		if systemdActive {
+			out["systemd_active"] = true
+			if goos == "linux" && euid != 0 {
+				out["note"] = "systemd service is active as root; run with sudo for full tunnel/traffic status"
+			} else {
+				out["note"] = "systemd service is active, but no local endpoint was found in state_dir; check --state-dir or restart the service"
+			}
+		}
+		return out, false, nil
+	}
+	payload["autostart_enabled"] = autostart
+	payload["service_name"] = serviceName
+	payload["state_dir"] = stateDir
+	if systemdActive {
+		payload["systemd_active"] = true
+	}
+	return payload, true, nil
+}
+
+// CollectServiceEnv captures environment overrides (e.g. DWR_STATE_DIR) for flags not passed explicitly on CLI.
+func CollectServiceEnv(args []string, flagToEnv map[string]string) map[string]string {
+	if len(flagToEnv) == 0 {
+		return nil
+	}
+	present := make(map[string]bool, len(flagToEnv))
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if !strings.HasPrefix(a, "-") || len(a) <= 1 {
+			continue
+		}
+		name := strings.TrimLeft(a, "-")
+		if eq := strings.IndexByte(name, '='); eq >= 0 {
+			name = name[:eq]
+		}
+		present[name] = true
+	}
+	var out map[string]string
+	for flagName, envKey := range flagToEnv {
+		if present[flagName] {
+			continue
+		}
+		if val := strings.TrimSpace(os.Getenv(envKey)); val != "" {
+			if out == nil {
+				out = make(map[string]string)
+			}
+			out[envKey] = val
+		}
+	}
+	return out
 }
 
 // StopLocalProcess requests a clean shutdown of the locally running process.
@@ -184,6 +269,19 @@ func RenderSystemdUnit(spec Spec) string {
 	if spec.WorkDir != "" {
 		workDirLine = fmt.Sprintf("WorkingDirectory=%s\n", spec.WorkDir)
 	}
+	var envLines strings.Builder
+	if len(spec.Env) > 0 {
+		keys := make([]string, 0, len(spec.Env))
+		for k := range spec.Env {
+			if strings.TrimSpace(k) != "" && spec.Env[k] != "" {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&envLines, "Environment=%s\n", quoteSystemdArg(k+"="+spec.Env[k]))
+		}
+	}
 	return fmt.Sprintf(`[Unit]
 Description=%s
 After=network-online.target
@@ -191,13 +289,13 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-%sExecStart=%s
+%s%sExecStart=%s
 Restart=on-failure
 RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
-`, spec.Description, workDirLine, execLine)
+`, spec.Description, workDirLine, envLines.String(), execLine)
 }
 
 // RenderWindowsRunCommand builds a quoted command string suitable for Windows HKCU Run autostart.
@@ -279,13 +377,36 @@ func ControlService(serviceName, action string) error {
 func IsAutostartEnabled(serviceName string) bool {
 	switch runtime.GOOS {
 	case "linux":
-		_, userMode := systemdUnitPath(serviceName)
-		return runSystemctl(userMode, "is-enabled", "--quiet", serviceName+".service") == nil
+		return querySystemdUnitState(serviceName, "is-enabled")
 	case "windows":
 		return runReg("query", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, "/v", serviceName) == nil
 	default:
 		return false
 	}
+}
+
+// IsServiceActive reports whether the Linux systemd service unit is currently active.
+func IsServiceActive(serviceName string) bool {
+	return querySystemdUnitState(serviceName, "is-active")
+}
+
+func querySystemdUnitState(serviceName, subcmd string) bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	unit := serviceName + ".service"
+	userUnitPath, userMode := systemdUnitPath(serviceName)
+	if !userMode {
+		return runSystemctl(false, subcmd, "--quiet", unit) == nil
+	}
+	if runSystemctl(true, subcmd, "--quiet", unit) == nil {
+		return true
+	}
+	// Non-root users commonly check status of a root-installed system unit.
+	if _, err := os.Stat(userUnitPath); errors.Is(err, os.ErrNotExist) {
+		return runSystemctl(false, subcmd, "--quiet", unit) == nil
+	}
+	return false
 }
 
 func systemdUnitPath(serviceName string) (string, bool) {

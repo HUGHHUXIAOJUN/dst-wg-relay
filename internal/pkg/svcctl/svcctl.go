@@ -155,20 +155,7 @@ func CollectServiceEnv(args []string, flagToEnv map[string]string) map[string]st
 	if len(flagToEnv) == 0 {
 		return nil
 	}
-	present := make(map[string]bool, len(flagToEnv))
-	for _, a := range args {
-		if a == "--" {
-			break
-		}
-		if !strings.HasPrefix(a, "-") || len(a) <= 1 {
-			continue
-		}
-		name := strings.TrimLeft(a, "-")
-		if eq := strings.IndexByte(name, '='); eq >= 0 {
-			name = name[:eq]
-		}
-		present[name] = true
-	}
+	present := extractPresentFlags(args)
 	var out map[string]string
 	for flagName, envKey := range flagToEnv {
 		if present[flagName] {
@@ -182,6 +169,48 @@ func CollectServiceEnv(args []string, flagToEnv map[string]string) map[string]st
 		}
 	}
 	return out
+}
+
+// AppendMissingEnvFlags materializes set environment overrides as explicit "--flag value" arguments
+// so service/autostart installers preserve them uniformly on both Linux systemd and Windows Run keys.
+func AppendMissingEnvFlags(args []string, flagToEnv map[string]string) []string {
+	out := append([]string(nil), args...)
+	if len(flagToEnv) == 0 {
+		return out
+	}
+	present := extractPresentFlags(args)
+	flagNames := make([]string, 0, len(flagToEnv))
+	for flagName := range flagToEnv {
+		flagNames = append(flagNames, flagName)
+	}
+	sort.Strings(flagNames)
+	for _, flagName := range flagNames {
+		if present[flagName] {
+			continue
+		}
+		if val := strings.TrimSpace(os.Getenv(flagToEnv[flagName])); val != "" {
+			out = append(out, "--"+flagName, val)
+		}
+	}
+	return out
+}
+
+func extractPresentFlags(args []string) map[string]bool {
+	present := make(map[string]bool)
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if !strings.HasPrefix(a, "-") || len(a) <= 1 {
+			continue
+		}
+		name := strings.TrimLeft(a, "-")
+		if eq := strings.IndexByte(name, '='); eq >= 0 {
+			name = name[:eq]
+		}
+		present[name] = true
+	}
+	return present
 }
 
 // StopLocalProcess requests a clean shutdown of the locally running process.
@@ -324,11 +353,23 @@ func InstallAutostart(spec Spec) error {
 		}
 		return runSystemctl(userMode, "enable", "--now", spec.Name+".service")
 	case "windows":
+		if err := validateWindowsAutostartSpec(spec); err != nil {
+			return err
+		}
 		cmdLine := RenderWindowsRunCommand(spec.ExecPath, spec.Args)
 		return runReg("add", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, "/v", spec.Name, "/t", "REG_SZ", "/d", cmdLine, "/f")
 	default:
 		return fmt.Errorf("autostart install is not implemented for %s", runtime.GOOS)
 	}
+}
+
+func validateWindowsAutostartSpec(spec Spec) error {
+	for k, v := range spec.Env {
+		if strings.TrimSpace(k) != "" && v != "" {
+			return fmt.Errorf("windows HKCU Run autostart cannot attach environment variable %q; pass equivalent CLI flags in Spec.Args instead", k)
+		}
+	}
+	return nil
 }
 
 // DisableAutostart turns off boot autostart cleanly without killing the current running process.

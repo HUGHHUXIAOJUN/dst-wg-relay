@@ -15,6 +15,7 @@ const (
 	defaultGeoIPLookupTemplate = "http://ip-api.com/json/%s?lang=zh-CN&fields=status,country,regionName,city"
 	fallbackIPInfoTemplate     = "https://ipinfo.io/%s/json"
 	geoIPLookupTimeout         = 5 * time.Second
+	geoIPTotalTimeout          = 8 * time.Second
 	geoIPRetryDelay            = 1 * time.Second
 	regionTimeoutFallback      = "超时"
 )
@@ -40,11 +41,13 @@ func defaultGeoIPProviders() []geoIPProvider {
 	}
 }
 
-// ResolveRegion resolves "--region auto" via multi-source GeoIP lookup (5s timeout per source
-// with one fallback retry) and returns "超时" if all providers fail, while preserving explicit
-// manual region labels unchanged.
+// ResolveRegion resolves "--region auto" via multi-source GeoIP lookup (up to 5s per source,
+// bounded by an overall 8s deadline across fallback/retry) and returns "超时" if all providers fail,
+// while preserving explicit manual region labels unchanged.
 func ResolveRegion(ctx context.Context, configured, publicIP string, dryRun bool, client *http.Client) string {
-	return resolveRegionWithProviders(ctx, configured, publicIP, dryRun, defaultGeoIPProviders(), geoIPRetryDelay, client)
+	lookupCtx, cancel := context.WithTimeout(ctx, geoIPTotalTimeout)
+	defer cancel()
+	return resolveRegionWithProviders(lookupCtx, configured, publicIP, dryRun, defaultGeoIPProviders(), geoIPRetryDelay, client)
 }
 
 func resolveRegionWithTemplate(ctx context.Context, configured, publicIP string, dryRun bool, urlTemplate string, client *http.Client) string {

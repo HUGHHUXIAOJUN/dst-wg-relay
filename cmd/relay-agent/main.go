@@ -209,7 +209,14 @@ func runAgent(args []string) {
 		logger.Error("invalid --rate-mbps value (must be >= 0)", "value", *rateMbps)
 		os.Exit(2)
 	}
-	resolvedRegion := agent.ResolveRegion(context.Background(), *region, *publicIP, *dryRun, nil)
+	if srcs, copied, migErr := identity.MigrateLegacyLinuxRootState(*stateDir); migErr != nil {
+		logger.Warn("failed to migrate legacy state files", "state_dir", *stateDir, "err", migErr)
+	} else if len(copied) > 0 {
+		logger.Info("migrated legacy state files to new default state_dir", "from", srcs, "to", *stateDir, "files", copied)
+	}
+	regionCtx, regionCancel := context.WithTimeout(context.Background(), 8*time.Second)
+	resolvedRegion := agent.ResolveRegion(regionCtx, *region, *publicIP, *dryRun, nil)
+	regionCancel()
 
 	monIface := strings.TrimSpace(*trafficIface)
 	if monIface == "" {
@@ -555,6 +562,8 @@ func resolveRelayCLITarget(args []string, extraFlags func(*flag.FlagSet), extraV
 		}
 	}
 
+	_, _, _ = identity.MigrateLegacyLinuxRootState(*stateDir)
+
 	if target.ControlURL == "" || target.NodeID == "" {
 		if rt, err := identity.LoadRelayRuntime(*stateDir, appName); err == nil {
 			if target.ControlURL == "" {
@@ -823,6 +832,10 @@ func handleServiceCmd(args []string) {
 		if !hasInstFlag && instName != "" {
 			runArgs = append(runArgs, "--instance", instName)
 		}
+		runArgs = svcctl.AppendMissingEnvFlags(runArgs, map[string]string{
+			"state-dir": "DWR_STATE_DIR",
+			"config":    "DWR_CONFIG",
+		})
 		desc := "dst-wg-relay Relay Node Agent"
 		if instName != "" {
 			desc += " (" + instName + ")"
@@ -832,10 +845,6 @@ func handleServiceCmd(args []string) {
 			Description: desc,
 			ExecPath:    exe,
 			Args:        runArgs,
-			Env: svcctl.CollectServiceEnv(args[1:], map[string]string{
-				"state-dir": "DWR_STATE_DIR",
-				"config":    "DWR_CONFIG",
-			}),
 		}); err != nil {
 			fmt.Fprintf(os.Stderr, "install service failed: %v\n", err)
 			os.Exit(1)

@@ -201,6 +201,12 @@ func runClient(args []string) {
 		}
 	}
 
+	if srcs, copied, migErr := identity.MigrateLegacyLinuxRootState(*stateDir); migErr != nil {
+		logger.Warn("failed to migrate legacy client state files", "state_dir", *stateDir, "err", migErr)
+	} else if len(copied) > 0 {
+		logger.Info("migrated legacy client state files to new default state_dir", "from", srcs, "to", *stateDir, "files", copied)
+	}
+
 	clientID, err := identity.LoadOrCreateClient(*stateDir)
 	if err != nil {
 		logger.Error("load persistent client identity failed", "err", err)
@@ -460,7 +466,9 @@ func handleStatusCmd(args []string) {
 		fmt.Fprintf(os.Stderr, "status query error: %v\n", err)
 		os.Exit(1)
 	}
-	if !liveEndpoint && payload["running"] == false {
+	running, _ := payload["running"].(bool)
+	if !liveEndpoint && !running {
+		_, _, _ = identity.MigrateLegacyLinuxRootState(*stateDir)
 		if id, idErr := identity.LoadOrCreateClient(*stateDir); idErr == nil {
 			payload["device_id"] = id.DeviceID
 			payload["client_public_key"] = id.KeyPair.PublicKey
@@ -499,16 +507,15 @@ func handleServiceCmd(args []string) {
 			fmt.Fprintf(os.Stderr, "resolve executable: %v\n", err)
 			os.Exit(1)
 		}
-		runArgs := append([]string{"run"}, args[1:]...)
+		runArgs := svcctl.AppendMissingEnvFlags(append([]string{"run"}, args[1:]...), map[string]string{
+			"state-dir": "DWR_STATE_DIR",
+			"config":    "DWR_CONFIG",
+		})
 		if err := svcctl.InstallAutostart(svcctl.Spec{
 			Name:        svcctl.ClientServiceName,
 			Description: "dst-wg-relay Host Client",
 			ExecPath:    exe,
 			Args:        runArgs,
-			Env: svcctl.CollectServiceEnv(args[1:], map[string]string{
-				"state-dir": "DWR_STATE_DIR",
-				"config":    "DWR_CONFIG",
-			}),
 		}); err != nil {
 			fmt.Fprintf(os.Stderr, "install autostart failed: %v\n", err)
 			os.Exit(1)

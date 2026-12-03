@@ -132,7 +132,7 @@
 | `--state-dir` | `DWR_STATE_DIR` | `state_dir` | `string` (OS 默认) | 持久化节点密钥 `node_token`、流量累计与本地控制端坐标目录（Linux root / `systemd` 默认固定为 `/var/lib/dst-wg-relay`，非 root 用户默认调用 `os.UserConfigDir()` 即 `~/.config/dst-wg-relay`） |
 | `--node-id` | `DWR_NODE_ID` | `node_id` | `string` (`"relay-01"`) | 全控制面唯一的节点 ID |
 | `--name` | `DWR_NODE_NAME` | `name` | `string` (`"公益测试节点 01"`) | Web 面板展示名称 |
-| `--region` | `DWR_REGION` | `region` | `string` (`"auto"`) | 节点地域/运营商标签；`"auto"` 会通过 `ip-api.com` / `ipinfo.io` 多源探测（各 5s 超时并补测 1 次，全失败显示 `"超时"`） |
+| `--region` | `DWR_REGION` | `region` | `string` (`"auto"`) | 节点地域/运营商标签；`"auto"` 会通过 `ip-api.com` / `ipinfo.io` 多源探测并补测 1 次（单源 5s、总耗时上限 8s，全失败显示 `"超时"`） |
 | `--public-ip` | `DWR_PUBLIC_IP` | `public_ip` | `string` (`"203.0.113.10"`) | 中转机公网 IPv4（对外下发客户端连接 Endpoint 及玩家公网地址） |
 | `--public-iface` | `DWR_PUBLIC_IFACE` | `public_iface` | `string` (`"eth0"`) | 出公网主网卡名（供 `nftables` NAT & 防火墙放行规则匹配） |
 | `--wg-iface` | `DWR_WG_IFACE` | `wg_iface` | `string` (`"wg0"`) | WireGuard 网卡名 |

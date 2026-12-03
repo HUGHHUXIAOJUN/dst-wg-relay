@@ -126,6 +126,29 @@ func TestResolveRegionMultiSourceFallbackRetryAndTimeout(t *testing.T) {
 	if deadCalls.Load() != 4 {
 		t.Fatalf("expected 4 total calls (2 providers x 2 rounds), got %d", deadCalls.Load())
 	}
+
+	// Case 4: hanging providers respect overall context deadline instead of stacking 21s.
+	hangSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer hangSrv.Close()
+
+	hangProviders := []geoIPProvider{
+		{name: "ip-api", urlTemplate: hangSrv.URL + "/%s", parse: parseIPAPIResponse},
+		{name: "ipinfo", urlTemplate: hangSrv.URL + "/%s", parse: parseIPInfoResponse},
+	}
+	boundedCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	if got := resolveRegionWithProviders(boundedCtx, "auto", "1.95.127.5", false, hangProviders, time.Second, hangSrv.Client()); got != "超时" {
+		t.Fatalf("expected bounded deadline fallback 超时, got %q", got)
+	}
+	if elapsed := time.Since(started); elapsed >= 500*time.Millisecond {
+		t.Fatalf("expected total deadline cap under 500ms, took %v", elapsed)
+	}
 }
 
 func TestTemplateLoaderPerNodeIsolationAndOnlineFallback(t *testing.T) {

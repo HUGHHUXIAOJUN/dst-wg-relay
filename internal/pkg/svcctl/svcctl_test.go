@@ -50,6 +50,24 @@ func TestCollectServiceEnvAndInspectRuntime(t *testing.T) {
 		t.Fatalf("unexpected collected service env: %#v", env)
 	}
 
+	gotArgs := AppendMissingEnvFlags([]string{"run", "--config=/cli.json"}, map[string]string{
+		"state-dir": "DWR_STATE_DIR",
+		"config":    "DWR_CONFIG",
+	})
+	wantArgs := []string{"run", "--config=/cli.json", "--state-dir", "/var/lib/custom-dwr"}
+	if len(gotArgs) != len(wantArgs) {
+		t.Fatalf("AppendMissingEnvFlags mismatch: got %v, want %v", gotArgs, wantArgs)
+	}
+	for i := range wantArgs {
+		if gotArgs[i] != wantArgs[i] {
+			t.Fatalf("AppendMissingEnvFlags[%d]=%q, want %q (all=%v)", i, gotArgs[i], wantArgs[i], gotArgs)
+		}
+	}
+
+	if err := validateWindowsAutostartSpec(Spec{Env: map[string]string{"DWR_STATE_DIR": `C:\dwr`}}); err == nil {
+		t.Fatal("expected Windows autostart validation to reject non-empty Spec.Env rather than silently dropping it")
+	}
+
 	dir := t.TempDir()
 	// Missing endpoint + inactive systemd -> running=false
 	out, live, err := inspectRuntimeWith(dir, "relay-agent", RelayServiceName,

@@ -11,11 +11,20 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strings"
+	"time"
 
 	"dst-wg-relay/internal/pkg/wgkey"
 )
 
 const linuxRootStateDir = "/var/lib/dst-wg-relay"
+
+var legacyLinuxRootStateDirs = []string{
+	"/root/.config/dst-wg-relay",
+	"/.dst-wg-relay",
+	"/root/.dst-wg-relay",
+}
 
 // ClientIdentity persists the host-client's WireGuard keypair across restarts (3.2 deduplication).
 type ClientIdentity struct {
@@ -60,6 +69,127 @@ func resolveDefaultStateDir(
 		return filepath.Join(home, ".dst-wg-relay")
 	}
 	return filepath.Join(".", ".dst-wg-relay")
+}
+
+// MigrateLegacyLinuxRootState copies persistent state files (identity, node token,
+// traffic baseline, and runtime metadata) from pre-fix Linux root directories
+// (/root/.config/dst-wg-relay, /.dst-wg-relay, /root/.dst-wg-relay) into /var/lib/dst-wg-relay
+// when the destination file does not yet exist.
+func MigrateLegacyLinuxRootState(stateDir string) (sources []string, copied []string, err error) {
+	return migrateLegacyStateDir(stateDir, runtime.GOOS, os.Geteuid(), legacyLinuxRootStateDirs)
+}
+
+func migrateLegacyStateDir(stateDir, goos string, euid int, legacyDirs []string) ([]string, []string, error) {
+	if goos != "linux" || euid != 0 {
+		return nil, nil, nil
+	}
+	cleanTarget := filepath.Clean(strings.TrimSpace(stateDir))
+	if cleanTarget != filepath.Clean(linuxRootStateDir) {
+		return nil, nil, nil
+	}
+	return copyMissingPersistentFiles(cleanTarget, legacyDirs)
+}
+
+func copyMissingPersistentFiles(targetDir string, legacyDirs []string) ([]string, []string, error) {
+	type candidate struct {
+		srcDir  string
+		srcPath string
+		modTime time.Time
+	}
+	bestByName := make(map[string]candidate)
+
+	for _, legacyDir := range legacyDirs {
+		cleanLegacy := filepath.Clean(strings.TrimSpace(legacyDir))
+		if cleanLegacy == "" || cleanLegacy == targetDir {
+			continue
+		}
+		entries, err := os.ReadDir(cleanLegacy)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !isPersistentStateFile(entry.Name()) {
+				continue
+			}
+			srcPath := filepath.Join(cleanLegacy, entry.Name())
+			info, statErr := entry.Info()
+			if statErr != nil || info.Size() == 0 {
+				continue
+			}
+			// Skip files already present in targetDir so active state is never overwritten.
+			if _, dstErr := os.Stat(filepath.Join(targetDir, entry.Name())); dstErr == nil {
+				continue
+			} else if !errors.Is(dstErr, os.ErrNotExist) {
+				continue
+			}
+
+			if prev, exists := bestByName[entry.Name()]; !exists || info.ModTime().After(prev.modTime) {
+				bestByName[entry.Name()] = candidate{
+					srcDir:  cleanLegacy,
+					srcPath: srcPath,
+					modTime: info.ModTime(),
+				}
+			}
+		}
+	}
+
+	if len(bestByName) == 0 {
+		return nil, nil, nil
+	}
+	if err := os.MkdirAll(targetDir, 0o700); err != nil {
+		return nil, nil, fmt.Errorf("create state dir %s: %w", targetDir, err)
+	}
+
+	names := make([]string, 0, len(bestByName))
+	for name := range bestByName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	sourceSet := make(map[string]struct{})
+	var sources, copied []string
+	for _, name := range names {
+		cand := bestByName[name]
+		raw, err := os.ReadFile(cand.srcPath)
+		if err != nil {
+			return sources, copied, fmt.Errorf("read legacy state %s: %w", cand.srcPath, err)
+		}
+		dstPath := filepath.Join(targetDir, name)
+		f, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return sources, copied, fmt.Errorf("write migrated state %s: %w", dstPath, err)
+		}
+		_, writeErr := f.Write(raw)
+		closeErr := f.Close()
+		if writeErr != nil {
+			_ = os.Remove(dstPath)
+			return sources, copied, fmt.Errorf("write migrated state %s: %w", dstPath, writeErr)
+		}
+		if closeErr != nil {
+			_ = os.Remove(dstPath)
+			return sources, copied, fmt.Errorf("close migrated state %s: %w", dstPath, closeErr)
+		}
+		if _, seen := sourceSet[cand.srcDir]; !seen {
+			sourceSet[cand.srcDir] = struct{}{}
+			sources = append(sources, cand.srcDir)
+		}
+		copied = append(copied, name)
+	}
+	sort.Strings(sources)
+	return sources, copied, nil
+}
+
+func isPersistentStateFile(name string) bool {
+	if !strings.HasSuffix(name, ".json") || strings.HasSuffix(name, ".endpoint.json") {
+		return false
+	}
+	return name == "client-identity.json" ||
+		strings.HasPrefix(name, "relay-") ||
+		strings.HasPrefix(name, "traffic-") ||
+		strings.HasSuffix(name, ".runtime.json")
 }
 
 // LoadOrCreateClient reads or generates a persistent ClientIdentity at <dir>/client-identity.json.

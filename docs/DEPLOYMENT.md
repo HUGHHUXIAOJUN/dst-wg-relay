@@ -38,13 +38,13 @@
 | `dst-wg-relay-client-linux-arm64.tar.gz` | **开服客户端**（Layer 3） | Linux `ARM64` (`aarch64`) | 同上 |
 | `SHA256SUMS.txt` | 校验文件 | 所有平台 | 上述所有压缩包的 SHA-256 校验值 |
 
-> **仓库维护者如何触发自动构建新安装包？**
-> 只需推送带 `v` 前缀的 Git Tag，GitHub Actions（[release.yml](../.github/workflows/release.yml)）就会自动跑完整测试、编译全架构、打包 WinDivert 与前端页面并发布到 Releases：
+> **仓库维护者如何触发自动构建新安装包与面板镜像？**
+> 只需推送带 `v` 前缀的 Git Tag，GitHub Actions（[release.yml](../.github/workflows/release.yml)）就会自动跑完整测试、编译全架构压缩包并推送控制面板多架构 Docker 镜像（`linux/amd64` + `linux/arm64`）到 GitHub Container Registry（`ghcr.io/hughhuxiaojun/dst-wg-relay-panel`）：
 > ```bash
 > git tag v1.0.0
 > git push origin v1.0.0
 > ```
-> *（如果当前仓库的 Releases 页面还没有发布第一个 tag 包，你可以先触发一次打 tag，或者在装有 Go 1.25+ 与 Node 22+ 的机器上源码编译。）*
+> *（首次推送 Tag 自动创建 GHCR Package 后，请在 GitHub 仓库右侧 **Packages -> Package settings** 确认一次可见性为 **Public**，即可免登录直接 `docker pull`；不需要注册 Docker Hub 账号。）*
 
 ---
 
@@ -53,7 +53,8 @@
 **适用情况**：你想自己部署一台网站管理面板 + 调度中心，供自己或朋友挂载中转节点和开服。
 
 * **机器要求**：1 核 1G 内存的 Linux 服务器即可（**控制面不转发任何游戏流量**，流量耗费极低）。
-* **系统依赖**：几乎零系统依赖，不需要安装 WireGuard、nftables 或 Node.js（压缩包里已经内置了编译好的 Web 前端页面）。
+* **系统依赖**：几乎零系统依赖，不需要安装 WireGuard、nftables 或 Node.js（压缩包和容器镜像里都已经内置了编译好的 Web 前端页面）。
+* *（如果打算用 **Docker Compose** 部署，放行第 1 步中的端口后，可直接跳转下方 **[第 3 步 -> 方式 C（Docker / Docker Compose 一键运行）](#第-3-步设置管理员密码并启动)**，无需下载 `.tar.gz`。）*
 
 ### 第 1 步：放行控制面端口（云厂商安全组 + 系统防火墙）
 在云服务器控制台安全组入站规则里放行：
@@ -106,7 +107,7 @@ rm -f panel.tar.gz
    * 能看到 **DST-WG-Relay 控制台** 且右上角显示 **控制面在线** 即成功。
    * 点击右上角 **节点管理登录 / 注册** → 用户名填 `admin`，密码填你设置的 `admin_token` 即可登录管理员账号（右上角还支持 **白色主题 / 黑色主题** 切换）。
 
-3. **后台常驻运行（二选一）**：
+3. **后台常驻运行（三选一）**：
    * **方式 A（不用 systemd，放在 tmux/screen 里直接跑）**：
      ```bash
      tmux new -s dwr-panel
@@ -135,8 +136,23 @@ rm -f panel.tar.gz
      sudo systemctl daemon-reload
      sudo systemctl enable --now dst-wg-relay-panel
      ```
+   * **方式 C（Docker / Docker Compose 一键运行控制面板）**：
+     无需手动下载压缩包或写 systemd unit，可直接使用仓库提供的 [deploy/docker/docker-compose.yml](../deploy/docker/docker-compose.yml)（内置编译好的前端页面与 `control-server`，支持 `amd64` 与 `arm64`；环境变量模板见 [deploy/docker/.env.example](../deploy/docker/.env.example)）：
+     ```bash
+     mkdir -p /opt/dst-wg-relay-panel && cd /opt/dst-wg-relay-panel
+     curl -fL -o docker-compose.yml \
+       https://raw.githubusercontent.com/HUGHHUXIAOJUN/dst-wg-relay/main/deploy/docker/docker-compose.yml
 
-*(可选提示：如果你在控制面前面挂了 Nginx/Caddy 反向代理 HTTPS，记得传 `--trust-proxy` 让限流按真实玩家 IP 统计，并让 Nginx 对 `/dwr.push.v1.RelayControlPush/` 使用 `grpc_pass` 或开启 `--grpc-listen :9090`。)*
+     # 务必改成你自己的强密码后启动（数据库将持久化在 ./data/control.db）
+     DWR_ADMIN_TOKEN="换成你的强密码_至少12位" docker compose up -d
+     ```
+     * 如果在控制面前面挂了 Nginx / Caddy 反代 HTTPS，可传入 `DWR_TRUST_PROXY=true`。
+     * 默认镜像 `ghcr.io/hughhuxiaojun/dst-wg-relay-panel:latest` 需仓库发布过带 `publish-panel-image` 的版本 Tag 后才可直接拉取；若暂未推送对应版本 Tag 或想直接从源码本地构建，可在仓库根目录执行：
+       ```bash
+       docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/docker-compose.build.yml up -d --build
+       ```
+
+*(可选提示：如果你在控制面前面挂了 Nginx/Caddy 反向代理 HTTPS，记得传 `--trust-proxy`（Docker 版可设 `DWR_TRUST_PROXY=true`）让限流按真实玩家 IP 统计，并让 Nginx 对 `/dwr.push.v1.RelayControlPush/` 使用 `grpc_pass` 或开启 `--grpc-listen :9090`。)*
 
 ---
 

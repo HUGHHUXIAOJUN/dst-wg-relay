@@ -76,8 +76,8 @@ func applyControlConfig(fs *flag.FlagSet, cfg *ControlConfig, refs controlFlagRe
 	jsoncfg.PickString(cliSet["migrate-json"], refs.migrateJSON, "DWR_MIGRATE_JSON", cfg.MigrateJSON)
 	jsoncfg.PickString(cliSet["admin-token"], refs.adminToken, "DWR_ADMIN_TOKEN", cfg.AdminToken)
 	jsoncfg.PickString(cliSet["web-dir"], refs.webDir, "DWR_WEB_DIR", cfg.WebDir)
-	jsoncfg.PickBool(cliSet["trust-proxy"], refs.trustProxy, "", cfg.TrustProxy)
-	jsoncfg.PickBool(cliSet["reachability-probe"], refs.reachabilityProbe, "", cfg.ReachabilityProbe)
+	jsoncfg.PickBool(cliSet["trust-proxy"], refs.trustProxy, "DWR_TRUST_PROXY", cfg.TrustProxy)
+	jsoncfg.PickBool(cliSet["reachability-probe"], refs.reachabilityProbe, "DWR_REACHABILITY_PROBE", cfg.ReachabilityProbe)
 	if err := jsoncfg.PickDuration(cliSet["lease-ttl"], refs.leaseTTL, "", cfg.LeaseTTL); err != nil {
 		return err
 	}

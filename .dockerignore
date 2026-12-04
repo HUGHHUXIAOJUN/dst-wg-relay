@@ -1,0 +1,11 @@
+.git
+.github
+bin
+build
+data
+release
+*.db
+*.db-shm
+*.db-wal
+web/portal/node_modules
+web/portal/dist

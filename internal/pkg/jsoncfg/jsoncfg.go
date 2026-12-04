@@ -328,6 +328,15 @@ func PickSlice(fromCLI bool, cliVal []string, envKey string, cfgVal []string) []
 	return nil
 }
 
+// EnvBool parses a boolean environment variable ("1/true/yes/on" or "0/false/no/off"),
+// returning fallback when unset or unrecognized.
+func EnvBool(key string, fallback bool) bool {
+	if v, ok := parseEnvBool(key); ok {
+		return v
+	}
+	return fallback
+}
+
 func parseEnvBool(key string) (bool, bool) {
 	v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
 	switch v {

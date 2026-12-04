@@ -21,6 +21,7 @@ import (
 	"dst-wg-relay/internal/control/server"
 	"dst-wg-relay/internal/control/store"
 	"dst-wg-relay/internal/pkg/buildinfo"
+	"dst-wg-relay/internal/pkg/jsoncfg"
 )
 
 func main() {
@@ -36,8 +37,8 @@ func main() {
 	migrateJSON := flag.String("migrate-json", envOr("DWR_MIGRATE_JSON", ""), "Optional legacy JSON file to auto-import into an empty SQLite database")
 	adminToken := flag.String("admin-token", envOr("DWR_ADMIN_TOKEN", "dev-admin-secret"), "Admin bearer token for management and official nodes")
 	webDir := flag.String("web-dir", envOr("DWR_WEB_DIR", "./web/portal/dist"), "Optional built web portal directory to serve")
-	trustProxy := flag.Bool("trust-proxy", false, "Trust X-Forwarded-For / X-Real-IP headers from reverse proxy for client IP quota")
-	reachabilityProbe := flag.Bool("reachability-probe", true, "Probe registered relay nodes externally for TCP/UDP security-group reachability")
+	trustProxy := flag.Bool("trust-proxy", jsoncfg.EnvBool("DWR_TRUST_PROXY", false), "Trust X-Forwarded-For / X-Real-IP headers from reverse proxy for client IP quota")
+	reachabilityProbe := flag.Bool("reachability-probe", jsoncfg.EnvBool("DWR_REACHABILITY_PROBE", true), "Probe registered relay nodes externally for TCP/UDP security-group reachability")
 	leaseTTL := flag.Duration("lease-ttl", 3*time.Minute, "Tunnel lease expiration without client heartbeat")
 	nodeOfflineAfter := flag.Duration("node-offline-after", 90*time.Second, "Duration without node heartbeat before marking offline")
 	nodeEvictAfter := flag.Duration("node-evict-after", 10*time.Minute, "Duration without node heartbeat before evicting dead node and orphan tunnels (<0 disables)")

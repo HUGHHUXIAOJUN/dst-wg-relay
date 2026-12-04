@@ -68,7 +68,7 @@ Linux 可执行 `uname -m` 确认架构：`x86_64` 选 **`amd64`**，`aarch64` �
 
 ### 按场景一句话快速起步（详细步骤见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)）
 
-* **我只装面板（Layer 1）**：下载 `dst-wg-relay-panel-linux-<架构>.tar.gz` 解压，放行 `8080/tcp`，直接执行 `./control-server --admin-token 你的管理员密码` 即可访问控制台。
+* **我只装面板（Layer 1）**：下载 `dst-wg-relay-panel-linux-<架构>.tar.gz` 解压，放行 `8080/tcp`，直接执行 `./control-server --admin-token 你的管理员密码` 即可访问控制台；或直接使用 [deploy/docker/docker-compose.yml](deploy/docker/docker-compose.yml)（`DWR_ADMIN_TOKEN=你的管理员密码 docker compose up -d`）通过容器一键部署。
 * **我只做节点（Layer 2）**：放行安全组 `51820/udp`、`20000-21000/udp`、`18080/tcp` 后，**一条 `.sh` 脚本全自动完成环境初始化 + 安装 + 启动**（无需单独下载 `sysctl.conf` 或二进制）：
   ```bash
   curl -fsSL https://raw.githubusercontent.com/HUGHHUXIAOJUN/dst-wg-relay/main/deploy/relay-init/setup-relay.sh -o setup-relay.sh
@@ -127,8 +127,9 @@ dst-wg-relay/
 │       ├── divert/       # IPv4/TCP/UDP 包与端口双向改写、校验和重算、Windows WinDivert 进程分流
 │       └── tunnel/       # 多引擎实现 (WinDivert+wireguard-go / Linux netns / netstack转发与SOCKS5 / DryRun)
 ├── web/portal/           # Vue 3 + Vite + TypeScript 控制面板 (节点监控、参数生成器与房间管理)
-├── deploy/               # Linux 中转机/客户端脚本、systemd unit 与三端 JSON 示例配置
-└── .github/workflows/    # GitHub Actions 自动测试、跨平台构建与 WinDivert 打包
+├── deploy/               # Linux 中转机/客户端脚本、systemd unit、Docker Compose 与 JSON 示例配置
+├── Dockerfile            # 控制面板（control-server + web/portal/dist）多架构容器镜像构建文件
+└── .github/workflows/    # GitHub Actions 自动测试、跨平台构建、WinDivert 打包与 GHCR 镜像推送
 ```
 
 ---
@@ -140,7 +141,7 @@ dst-wg-relay/
   - **控制面 (`control-server`)**：完整实现 SQLite WAL 持久化（兼容旧 JSON 自动迁移）、PBKDF2 账号登录与 3 次错误锁定、连续/指定端口块调度与 `exclude_ports` 避让、外网安全组 TCP/UDP 可达性探活、HTTP/2 `h2c`（及可选独立 `--grpc-listen`）gRPC 主动推送。
   - **中转端 (`relay-agent`)**：完整实现 `wg` CLI、`nftables` UDP/TCP DNAT 与动态/静态出站白名单、UDP/TCP SYN 防洪、`--allow-egress` 受控出口、`/proc/net/dev` + `vnstat` 月流量配额熔断与重置、`--instance` 多实例隔离、CLI `release` / `kick`，并提供 `--dry-run` 本地联调模式。
   - **客户端 (`host-client`)**：完整实现四大工作模式（DST 多世界预探测与 `server.ini` 自动对齐/还原、通用游戏免改本地端口 NAT、纯用户态 `netstack` `--forward` 端口映射、`--socks5` 受控出口网关），以及 Windows `WinDivert + wireguard-go`、Linux `ip netns`、`DryRun` 引擎。
-  - **CI / 发布流程**：[ci.yml](.github/workflows/ci.yml) 在日常 push / PR 时运行 `go vet`、`go test -v -race ./...` 与 `web/portal` 构建检查；[release.yml](.github/workflows/release.yml) 仅在推送 `v*` Tag 时自动交叉编译全架构完整压缩包、校验打包官方 WinDivert 2.2.2 并发布到 GitHub Releases。
+  - **CI / 发布流程**：[ci.yml](.github/workflows/ci.yml) 在日常 push / PR 时运行 `go vet`、`go test -v -race ./...` 与 `web/portal` 构建检查；[release.yml](.github/workflows/release.yml) 仅在推送 `v*` Tag 时自动交叉编译全架构完整压缩包、校验打包官方 WinDivert 2.2.2 发布到 GitHub Releases，并构建推送控制面板多架构镜像至 `ghcr.io/hughhuxiaojun/dst-wg-relay-panel`。
 - **Web 控制台（`web/portal`）**：
   - Vue 3 + TypeScript + Vite 界面，支持**白色（浅色）/ 黑色（深色）主题一键切换**与仓库快捷入口，提供控制面状态、节点分段延迟与安全组可达性展示、流量监控与重置、账号登录/注册与 `EnrollToken` 管理、节点释放与踢房操作，以及交互式 `relay-agent` / `host-client` 启动命令与 JSON 配置导出（`relay-agent.json` / `host-client.json`）。
 

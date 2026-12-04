@@ -1,0 +1,20 @@
+services:
+  control-server:
+    image: ghcr.io/hughhuxiaojun/dst-wg-relay-panel:latest
+    container_name: dst-wg-relay-panel
+    restart: unless-stopped
+    ports:
+      - "${DWR_PORT:-8080}:8080"
+      # 若启用独立 gRPC 推送端口（同时设置 DWR_GRPC_LISTEN: ":9090"），取消下一行注释：
+      # - "9090:9090"
+    environment:
+      DWR_LISTEN: ":8080"
+      DWR_DATA: "/data/control.db"
+      DWR_WEB_DIR: "/app/web/portal/dist"
+      # 务必改成你自己的强密码（至少 12 位）
+      DWR_ADMIN_TOKEN: "${DWR_ADMIN_TOKEN:-CHANGE_ME_ADMIN_TOKEN}"
+      # 若前面挂了 Nginx / Caddy HTTPS 反向代理，设为 true：
+      DWR_TRUST_PROXY: "${DWR_TRUST_PROXY:-false}"
+      DWR_REACHABILITY_PROBE: "${DWR_REACHABILITY_PROBE:-true}"
+    volumes:
+      - ./data:/data

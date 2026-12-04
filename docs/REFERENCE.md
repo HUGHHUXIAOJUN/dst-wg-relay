@@ -93,15 +93,15 @@
 | `--migrate-json` | `DWR_MIGRATE_JSON` | `migrate_json` | `string` (`""`) | 当 SQLite 为空库时自动导入的历史 JSON 状态文件（留空则自动尝试同目录 `control-state.json`） |
 | `--admin-token` | `DWR_ADMIN_TOKEN` | `admin_token` | `string` (`"dev-admin-secret"`) | 超级管理员 Bearer Token（兼作官方默认节点接入凭证，支持网页账号 `admin` 登录） |
 | `--web-dir` | `DWR_WEB_DIR` | `web_dir` | `string` (`"./web/portal/dist"`) | 内置托管的 Web Portal 静态编译产物目录 |
-| `--trust-proxy` | — | `trust_proxy` | `bool` (`false`) | 是否信任反向代理透传的 `X-Forwarded-For` / `X-Real-IP` 作为来源公网 IP 配额依据 |
-| `--reachability-probe` | — | `reachability_probe` | `bool` (`true`) | 控制面是否从外网主动探测已注册节点的端口池（TCP+UDP）可达性 |
+| `--trust-proxy` | `DWR_TRUST_PROXY` | `trust_proxy` | `bool` (`false`) | 是否信任反向代理透传的 `X-Forwarded-For` / `X-Real-IP` 作为来源公网 IP 配额依据 |
+| `--reachability-probe` | `DWR_REACHABILITY_PROBE` | `reachability_probe` | `bool` (`true`) | 控制面是否从外网主动探测已注册节点的端口池（TCP+UDP）可达性 |
 | `--lease-ttl` | — | `lease_ttl` | `duration` (`3m`) | 客户端失联无心跳后的隧道租约过期时间（JSON 支持 `"3m"` 或秒数） |
 | `--node-offline-after` | — | `node_offline_after` | `duration` (`90s`) | 节点失联无心跳后在列表标为离线的超时阈值 |
 | `--node-evict-after` | — | `node_evict_after` | `duration` (`10m`) | 节点离线超过该时长后踢除死节点并回收名下孤儿隧道（设为 `<0`如 `"-1s"` 禁用自动踢除） |
 | `--max-tunnels-per-user` | — | `max_tunnels_per_user` | `int` (`2`) | 单个 `user_id` 允许同时持有的活跃隧道上限 |
 | `--max-tunnels-per-ip` | — | `max_tunnels_per_ip` | `int` (`2`) | 单个源公网 IP 允许同时持有的活跃隧道上限 |
 
-示例参考：[deploy/systemd/control-server.example.json](../deploy/systemd/control-server.example.json)。
+示例参考：[deploy/systemd/control-server.example.json](../deploy/systemd/control-server.example.json)；Docker 部署环境变量模板见 [deploy/docker/.env.example](../deploy/docker/.env.example) 与 [deploy/docker/docker-compose.yml](../deploy/docker/docker-compose.yml)。
 
 ---
 

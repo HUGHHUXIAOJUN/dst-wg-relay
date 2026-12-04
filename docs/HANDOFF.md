@@ -101,7 +101,7 @@
 
 ## 5. 本仓库当前已完成内容（已接入 SQLite、gRPC 推送、WinDivert/wireguard-go 与安全防线）
 
-> ✅ **CI 与发布说明**：日常 push / PR 由 GitHub Actions（[ci.yml](../.github/workflows/ci.yml)）运行 `go vet`、`go test -v -race ./...` 与前端构建校验；打 `v*` Tag 时由 [release.yml](../.github/workflows/release.yml) 自动编译 Linux `amd64/arm64`、Windows `amd64` 完整角色包（含 WinDivert 2.2.2 与前端产物）并发布到 GitHub Releases。
+> ✅ **CI 与发布说明**：日常 push / PR 由 GitHub Actions（[ci.yml](../.github/workflows/ci.yml)）运行 `go vet`、`go test -v -race ./...` 与前端构建校验；打 `v*` Tag 时由 [release.yml](../.github/workflows/release.yml) 自动编译 Linux `amd64/arm64`、Windows `amd64` 完整角色包（含 WinDivert 2.2.2 与前端产物）发布到 GitHub Releases，并构建推送控制面板多架构 Docker 镜像至 GHCR（`ghcr.io/hughhuxiaojun/dst-wg-relay-panel`）。
 
 已完成模块：
 - [x] **共享协议、gRPC 推送与基础工具** (`internal/pkg/wgkey`, `internal/pkg/gamespec`, `internal/pkg/proto`, `internal/pkg/pushrpc`, `internal/pkg/identity`, `internal/pkg/svcctl`)：Curve25519 密钥对生成与本地持久化、可扩展游戏模板（支持 `default_ports` 与 `require_port_align`）、统一 DTO（含 `preferred_ports` 指定公网端口冲突校验）、gRPC Server-Streaming 主动推送通道、systemd/Windows 自启与状态控制。

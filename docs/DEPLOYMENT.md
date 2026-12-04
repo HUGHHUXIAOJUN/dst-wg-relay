@@ -54,33 +54,31 @@
 
 * **机器要求**：1 核 1G 内存的 Linux 服务器即可（**控制面不转发任何游戏流量**，流量耗费极低）。
 * **系统依赖**：几乎零系统依赖，不需要安装 WireGuard、nftables 或 Node.js（压缩包和容器镜像里都已经内置了编译好的 Web 前端页面）。
-* *（如果打算用 **Docker Compose** 部署，放行第 1 步中的端口后，可直接跳转下方 **[第 3 步 -> 方式 C（Docker / Docker Compose 一键运行）](#第-3-步设置管理员密码并启动)**，无需下载 `.tar.gz`。）*
 
 ### 第 1 步：放行控制面端口（云厂商安全组 + 系统防火墙）
 在云服务器控制台安全组入站规则里放行：
 * **`8080/tcp`**：网页控制台 + API + gRPC 主动推送端口（如果前面配 Nginx/Caddy 反代 HTTPS，则放行 `80/tcp` 和 `443/tcp`）。
 * *（可选）* 如果反向代理剥离了 HTTP/2 并启用了 `--grpc-listen :9090`，额外放行 `9090/tcp`。
 
-### 第 2 步：下载面板完整包并解压
+### 第 2 步：安装并启动面板（方式一 / 方式二任选其一）
 
-登录你的 Linux 服务器，按你的架构下载（以 `linux-amd64` 为例，ARM 机器把 `amd64` 换成 `arm64`）：
+#### 方式一：自己手动安装（下载预编译包）
 
-```bash
-mkdir -p /opt/dst-wg-relay-panel && cd /opt/dst-wg-relay-panel
+1. **下载面板完整包并解压**：
+   登录你的 Linux 服务器，按你的架构下载（以 `linux-amd64` 为例，ARM 机器把 `amd64` 换成 `arm64`）：
+   ```bash
+   mkdir -p /opt/dst-wg-relay-panel && cd /opt/dst-wg-relay-panel
 
-# 下载最新面板完整包（内置了 control-server 二进制与前端网页文件）
-curl -fL -o panel.tar.gz \
-  https://github.com/HUGHHUXIAOJUN/dst-wg-relay/releases/latest/download/dst-wg-relay-panel-linux-amd64.tar.gz
+   # 下载最新面板完整包（内置了 control-server 二进制与前端网页文件）
+   curl -fL -o panel.tar.gz \
+     https://github.com/HUGHHUXIAOJUN/dst-wg-relay/releases/latest/download/dst-wg-relay-panel-linux-amd64.tar.gz
 
-tar -xzf panel.tar.gz --strip-components=1
-rm -f panel.tar.gz
-```
+   tar -xzf panel.tar.gz --strip-components=1
+   rm -f panel.tar.gz
+   ```
+   解压后目录下应该能直接看到 `control-server`、`web/portal/dist/`、`control-server.example.json`。
 
-解压后目录下应该能直接看到 `control-server`、`web/portal/dist/`、`control-server.example.json`。
-
-### 第 3 步：设置管理员密码并启动
-
-1. **创建配置文件**（也可以不用文件，直接用命令行参数）：
+2. **创建配置文件并设置管理员密钥**（也可以不用文件，直接用命令行参数）：
    ```bash
    cp control-server.example.json control-server.json
    ```
@@ -99,22 +97,18 @@ rm -f panel.tar.gz
    chmod 600 control-server.json
    ```
 
-2. **先测试启动**（放前台确认能正常打开网页）：
-   ```bash
-   ./control-server
-   ```
-   看到监听 `:8080` 日志后，用浏览器访问 `http://你的面板服务器IP:8080`：
-   * 能看到 **DST-WG-Relay 控制台** 且右上角显示 **控制面在线** 即成功。
-   * 点击右上角 **节点管理登录 / 注册** → 用户名填 `admin`，密码填你设置的 `admin_token` 即可登录管理员账号（右上角还支持 **白色主题 / 黑色主题** 切换）。
-
-3. **后台常驻运行（三选一）**：
-   * **方式 A（不用 systemd，放在 tmux/screen 里直接跑）**：
+3. **启动面板（测试或后台常驻）**：
+   * **前台测试启动**（先确认看到监听 `:8080` 日志且能打开网页）：
+     ```bash
+     ./control-server
+     ```
+   * **后台常驻方式 A（不用 systemd，放在 tmux/screen 里直接跑）**：
      ```bash
      tmux new -s dwr-panel
      cd /opt/dst-wg-relay-panel && ./control-server
      # 按 Ctrl+B 再按 D 放到后台
      ```
-   * **方式 B（用 systemd 托管并开机自启）**：
+   * **后台常驻方式 B（用 systemd 托管并开机自启）**：
      ```bash
      sudo tee /etc/systemd/system/dst-wg-relay-panel.service >/dev/null <<'EOF'
      [Unit]
@@ -136,21 +130,31 @@ rm -f panel.tar.gz
      sudo systemctl daemon-reload
      sudo systemctl enable --now dst-wg-relay-panel
      ```
-   * **方式 C（Docker / Docker Compose 一键运行控制面板）**：
-     无需手动下载压缩包或写 systemd unit，可直接使用仓库提供的 [deploy/docker/docker-compose.yml](../deploy/docker/docker-compose.yml)（内置编译好的前端页面与 `control-server`，支持 `amd64` 与 `arm64`；环境变量模板见 [deploy/docker/.env.example](../deploy/docker/.env.example)）：
-     ```bash
-     mkdir -p /opt/dst-wg-relay-panel && cd /opt/dst-wg-relay-panel
-     curl -fL -o docker-compose.yml \
-       https://raw.githubusercontent.com/HUGHHUXIAOJUN/dst-wg-relay/main/deploy/docker/docker-compose.yml
 
-     # 务必改成你自己的强密码后启动（数据库将持久化在 ./data/control.db）
-     DWR_ADMIN_TOKEN="换成你的强密码_至少12位" docker compose up -d
-     ```
-     * 如果在控制面前面挂了 Nginx / Caddy 反代 HTTPS，可传入 `DWR_TRUST_PROXY=true`。
-     * 默认镜像 `ghcr.io/hughhuxiaojun/dst-wg-relay-panel:latest` 需仓库发布过带 `publish-panel-image` 的版本 Tag 后才可直接拉取；若暂未推送对应版本 Tag 或想直接从源码本地构建，可在仓库根目录执行：
-       ```bash
-       docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/docker-compose.build.yml up -d --build
-       ```
+#### 方式二：Docker / Docker Compose 一键安装
+
+无需手动下载压缩包或写 `systemd` unit，可直接使用仓库提供的 [deploy/docker/docker-compose.yml](../deploy/docker/docker-compose.yml)（内置编译好的前端页面与 `control-server`，支持 `amd64` 与 `arm64`；环境变量模板见 [deploy/docker/.env.example](../deploy/docker/.env.example)）：
+
+```bash
+mkdir -p /opt/dst-wg-relay-panel && cd /opt/dst-wg-relay-panel
+curl -fL -o docker-compose.yml \
+  https://raw.githubusercontent.com/HUGHHUXIAOJUN/dst-wg-relay/main/deploy/docker/docker-compose.yml
+
+# 务必改成你自己的强密码后启动（数据库将持久化在 ./data/control.db）
+DWR_ADMIN_TOKEN="换成你的强密码_至少12位" docker compose up -d
+```
+
+* 如果在控制面前面挂了 Nginx / Caddy 反代 HTTPS，可传入 `DWR_TRUST_PROXY=true`。
+* 若不想拉取 GHCR 预构建镜像、想直接从源码本地构建，可在仓库根目录执行：
+  ```bash
+  docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/docker-compose.build.yml up -d --build
+  ```
+
+### 第 3 步：访问网页控制台并登录管理员
+
+用浏览器访问 `http://你的面板服务器IP:8080`：
+* 能看到 **DST-WG-Relay 控制台** 且右上角显示 **控制面在线** 即安装成功。
+* 点击右上角 **节点管理登录 / 注册** → 用户名填 `admin`，密码填你设置的管理员密钥（`admin_token` / `DWR_ADMIN_TOKEN`）即可登录管理员账号（右上角还支持 **白色主题 / 黑色主题** 切换）。
 
 *(可选提示：如果你在控制面前面挂了 Nginx/Caddy 反向代理 HTTPS，记得传 `--trust-proxy`（Docker 版可设 `DWR_TRUST_PROXY=true`）让限流按真实玩家 IP 统计，并让 Nginx 对 `/dwr.push.v1.RelayControlPush/` 使用 `grpc_pass` 或开启 `--grpc-listen :9090`。)*
 

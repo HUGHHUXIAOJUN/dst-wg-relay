@@ -68,7 +68,9 @@ Linux 可执行 `uname -m` 确认架构：`x86_64` 选 **`amd64`**，`aarch64` �
 
 ### 按场景一句话快速起步（详细步骤见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)）
 
-* **我只装面板（Layer 1）**：下载 `dst-wg-relay-panel-linux-<架构>.tar.gz` 解压，放行 `8080/tcp`，直接执行 `./control-server --admin-token 你的管理员密码` 即可访问控制台；或直接使用 [deploy/docker/docker-compose.yml](deploy/docker/docker-compose.yml)（`DWR_ADMIN_TOKEN=你的管理员密码 docker compose up -d`）通过容器一键部署。
+* **我只装面板（Layer 1）**（放行 `8080/tcp`，两种方式任选其一）：
+  * **方式一（自己手动安装）**：下载 `dst-wg-relay-panel-linux-<架构>.tar.gz` 解压，直接执行 `./control-server --admin-token 你的管理员密码` 即可访问控制台。
+  * **方式二（Docker 一键安装）**：下载 [deploy/docker/docker-compose.yml](deploy/docker/docker-compose.yml) 到工作目录，执行 `DWR_ADMIN_TOKEN="你的管理员密码" docker compose up -d` 即可启动容器（支持 `amd64` / `arm64`）。
 * **我只做节点（Layer 2）**：放行安全组 `51820/udp`、`20000-21000/udp`、`18080/tcp` 后，**一条 `.sh` 脚本全自动完成环境初始化 + 安装 + 启动**（无需单独下载 `sysctl.conf` 或二进制）：
   ```bash
   curl -fsSL https://raw.githubusercontent.com/HUGHHUXIAOJUN/dst-wg-relay/main/deploy/relay-init/setup-relay.sh -o setup-relay.sh
